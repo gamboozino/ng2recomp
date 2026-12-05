@@ -89,6 +89,14 @@ float SubFrameAlpha();
 // Real elapsed time (seconds) between the previous sub-frame and current sub-frame.
 double SubFrameDeltaSec();
 
+// Raw vfr_fps_limit (NG2_VFR_CAP overrides it). The menu offers two values:
+// -2 = Match Refresh (the highest whole 60 Hz split the display holds, which is
+// the display's own rate on 120/180/240 Hz panels), 120 = a fixed 120 cap.
+// Legacy / test values still work: any negative value is treated as -2, 0 is
+// unlimited and >0 is an explicit cap.
+int32_t VfrFpsLimitSetting();
+// True when the limit is negative (Match Refresh).
+bool VfrMatchRefresh();
 // Effective host FPS cap in VFR mode (0.0 = unlimited / VSync paced).
 double EffectiveVfrFpsLimit();
 
@@ -100,15 +108,16 @@ bool GetVfrLogicWindowAnchor(int64_t* outWindowStartNs, int64_t* outPeriodNs);
 // pass loops back for another sub-frame or concludes the current logic frame.
 bool DecideSubFrameContinue();
 
-// Two-stage VFR loop decision around OnSwap / WaitForWorker:
-// PrepareVfrSwapContinue() handles mid-frame 30fps promotion and checks if the
-// logic window has time left before WaitForWorker.
-// LatchVfrContinueAfterSwap() latches the authoritative loop decision after
-// WaitForWorker / RunSwap returns, reserving queuedSwapWaitNs for a still-
-// queued worker swap so VSync FIFO and GPU bottlenecks never over-queue passes.
+// Two-stage sub-frame loop decision around OnSwap / WaitForWorker (both VFR and Fixed 120):
+// Prepare*SwapContinue() handles mid-frame 30fps promotion and early checks before WaitForWorker.
+// Latch*ContinueAfterSwap() latches the authoritative loop decision after WaitForWorker / RunSwap
+// returns, skipping an overloaded Pass 1 on Fixed 120 or extra VFR passes so 60 Hz logic TPS
+// stays locked without globally degrading to 60 Hz.
 bool PrepareVfrSwapContinue();
 bool LatchVfrContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs = 0,
                                bool fifoPresent = false);
+bool PrepareFixed120SwapContinue();
+bool LatchFixed120ContinueAfterSwap(bool mightLoop, int64_t queuedSwapWaitNs = 0);
 bool IsPassDecisionLatched();
 
 // Returns the latched loop decision from DecideSubFrameContinue() /

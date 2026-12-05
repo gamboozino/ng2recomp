@@ -88,7 +88,7 @@ struct VfrPresentTelemetry {
   int64_t nextPaceNs = 0;             // Scheduled PaceVfrPresent target (0 if uncapped/FIFO-bypassed)
   int64_t renderPresentPeriodNs = 0;  // EMA of actual end-to-end present intervals (ns)
   int64_t renderActiveWorkNs = 0;     // EMA of acquire+blit+submit+present duration (excl. pace sleep)
-  int64_t drawWorkerWorkNs = 0;       // DrawWorker avgSwapWorkNs (0 when disabled)
+  int64_t drawWorkerWorkNs = 0;       // DrawWorker avgSwapWorkNs (excl. pace sleep; 0 when disabled)
   uint32_t inFlightPresents = 0;      // Presents queued to RenderCommands not yet finished
   uint32_t presentsBeforePace = 0;    // In-flight presents that have not exited PaceVfrPresent yet
   uint32_t drawWorkerPendingSwaps = 0;// Swaps queued to DrawWorker not yet entered Present()

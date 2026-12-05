@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -88,11 +87,10 @@ inline bool IsGuestReadable(uint32_t addr, uint32_t size) {
 // Guest globals (TU3).
 constexpr uint32_t kPoseTablesBase = 0x83AA56C8;
 constexpr uint32_t kPoseTable980Offset = 704;   // 0x2C0
-constexpr uint32_t kRootCacheTableOffset = 736; // 0x2E0
+constexpr uint32_t kModelTable976Offset = 976;  // 0x3D0 (used by sub_8371EE68)
 constexpr uint32_t kPoseTableE00Offset = 1104;  // 0x450
 constexpr uint32_t kPoseTable1152Offset = 1152; // 0x480
 constexpr uint32_t kPoseTableAD0Offset = 1216;  // 0x4C0
-constexpr uint32_t kPartParityTableOffset = 688; // 0x2B0
 constexpr uint32_t kActiveRenderBufIdx = 0x84C3DA38;
 
 constexpr uint32_t kRenderObjectTable = 0x84C3DC60;
@@ -105,21 +103,14 @@ constexpr uint32_t kCharSlotCount = 16;
 constexpr uint32_t kCharPosXOffset = 0x270;
 constexpr uint32_t kCharHealthOffset = 0x591E;
 
-constexpr uint32_t kBonePaletteArray = 0x83C105D8;
-constexpr uint32_t kBonePaletteSlotIdx = 0x84C537F0;
-constexpr uint32_t kMaxBoneGroups = 32;
-constexpr uint32_t kMaxBonesPerGroup = 256;
-constexpr uint32_t kBoneGroupByteStride = 0x3000; // 256 * 48 bytes
-
 // Any displacement above this threshold in a single logic frame is treated as
 // a teleport / camera-cut staging jump / pool reuse and snaps to Curr.
 constexpr float kTeleportThreshold = 4.0f;
 constexpr float kTeleportThresholdSq = kTeleportThreshold * kTeleportThreshold;
 
-// Scale ratio / orthogonality bounds outside which affine decomposition falls
-// back cleanly to Curr (prevents shear distortion and dismemberment spikes).
+// Orthogonality / scale bounds outside which affine decomposition falls back
+// cleanly to Curr (prevents shear distortion and dismemberment spikes).
 constexpr float kMinBoneScale = 1e-4f;
-constexpr float kMaxScaleAnisotropy = 1.12f;
 constexpr float kMaxAxisDot = 0.08f;
 constexpr float kMinDet = 1e-4f;
 constexpr float kMaxScaleJumpRatio = 2.5f;
@@ -139,9 +130,10 @@ struct Quat {
 
 struct DecomposedPose {
   bool validAffine = false;
+  bool mirrored = false;
   Quat rot{};
   Vec3 trans{};
-  float scale = 1.0f;
+  Vec3 scale{1.0f, 1.0f, 1.0f};
   float raw[4][4] = {};
 };
 
@@ -282,34 +274,10 @@ inline void StoreMat4BE(const float in[4][4], uint8_t* dstBE) {
 #endif
 }
 
-// Writes one 4x4 row-major matrix (transposed to 3 vec4 columns: 48B) into
-// Vertex Fetch Slot 94 BE guest memory, matching sub_8232EAA0 bit-for-bit.
-inline void StoreSlot94MatBE(const float in[4][4], uint8_t* dstBE) {
-#if defined(__SSSE3__) || defined(__AVX2__)
-  const __m128i shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-  __m128 r0 = _mm_loadu_ps(in[0]);
-  __m128 r1 = _mm_loadu_ps(in[1]);
-  __m128 r2 = _mm_loadu_ps(in[2]);
-  __m128 r3 = _mm_loadu_ps(in[3]);
-  _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBE + 0), _mm_shuffle_epi8(_mm_castps_si128(r0), shuf));
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBE + 16), _mm_shuffle_epi8(_mm_castps_si128(r1), shuf));
-  _mm_storeu_si128(reinterpret_cast<__m128i*>(dstBE + 32), _mm_shuffle_epi8(_mm_castps_si128(r2), shuf));
-#else
-  uint32_t* u = reinterpret_cast<uint32_t*>(dstBE);
-  for (int col = 0; col < 3; col++) {
-    for (int row = 0; row < 4; row++) {
-      uint32_t bits;
-      std::memcpy(&bits, &in[row][col], sizeof(bits));
-      u[col * 4 + row] = rex::byte_swap(bits);
-    }
-  }
-#endif
-}
-
 // Decomposes a big-endian 64B row-major 4x4 affine matrix into rotation quat,
-// uniform scale, and translation. Marks validAffine=false for degenerate,
-// collapsed (zero-scale dismemberment), non-uniformly scaled, or sheared mats.
+// per-axis scale, handedness (mirrored), and translation. Marks
+// validAffine=false for degenerate, collapsed (zero-scale dismemberment), or
+// sheared matrices.
 DecomposedPose DecomposeFromBE64(const uint8_t* srcBE) {
   DecomposedPose out{};
   LoadMat4BE(srcBE, out.raw);
@@ -334,8 +302,7 @@ DecomposedPose DecomposeFromBE64(const uint8_t* srcBE) {
   float s1 = Length3(r1);
   float s2 = Length3(r2);
   float minS = std::min({s0, s1, s2});
-  float maxS = std::max({s0, s1, s2});
-  if (minS <= kMinBoneScale || maxS > minS * kMaxScaleAnisotropy) {
+  if (minS <= kMinBoneScale) {
     return out;
   }
 
@@ -350,8 +317,12 @@ DecomposedPose DecomposeFromBE64(const uint8_t* srcBE) {
   }
 
   float det = Dot3(u0, Cross3(u1, u2));
-  if (det <= kMinDet) {
+  if (std::abs(det) <= kMinDet) {
     return out;
+  }
+  const bool mirrored = (det < 0.0f);
+  if (mirrored) {
+    u2 = {-u2.x, -u2.y, -u2.z};
   }
 
   // Re-orthonormalize via Gram-Schmidt (u0 is already unit length).
@@ -364,25 +335,31 @@ DecomposedPose DecomposeFromBE64(const uint8_t* srcBE) {
       {u2.x, u2.y, u2.z},
   };
   out.rot = Mat3ToQuat(rotM);
-  out.scale = (s0 + s1 + s2) / 3.0f;
+  out.scale = {s0, s1, s2};
+  out.mirrored = mirrored;
   out.trans = {out.raw[3][0], out.raw[3][1], out.raw[3][2]};
   out.validAffine = true;
   return out;
 }
 
 // Synthesizes a row-major 4x4 float matrix between prev and curr at alpha,
-// snapping safely to curr on cut flags, invalid/non-uniform decompositions,
+// snapping safely to curr on cut flags, invalid/mismatched decompositions,
 // sudden scale pops, or displacements above kTeleportThreshold.
 void InterpolateDecomposedMat4(const DecomposedPose& prev,
                                const DecomposedPose& curr, float alpha, bool cut,
                                float out[4][4]) {
   if (cut || alpha >= 0.999f || !prev.validAffine || !curr.validAffine ||
+      prev.mirrored != curr.mirrored ||
       std::memcmp(prev.raw, curr.raw, sizeof(curr.raw)) == 0) {
     std::memcpy(out, curr.raw, sizeof(curr.raw));
     return;
   }
-  if (curr.scale > prev.scale * kMaxScaleJumpRatio ||
-      prev.scale > curr.scale * kMaxScaleJumpRatio) {
+  auto scaleJump = [](float a, float b) {
+    return b > a * kMaxScaleJumpRatio || a > b * kMaxScaleJumpRatio;
+  };
+  if (scaleJump(prev.scale.x, curr.scale.x) ||
+      scaleJump(prev.scale.y, curr.scale.y) ||
+      scaleJump(prev.scale.z, curr.scale.z)) {
     std::memcpy(out, curr.raw, sizeof(curr.raw));
     return;
   }
@@ -397,14 +374,18 @@ void InterpolateDecomposedMat4(const DecomposedPose& prev,
   }
 
   Quat q = SlerpQuat(prev.rot, curr.rot, alpha);
-  float s = prev.scale + (curr.scale - prev.scale) * alpha;
+  const float sx = prev.scale.x + (curr.scale.x - prev.scale.x) * alpha;
+  const float sy = prev.scale.y + (curr.scale.y - prev.scale.y) * alpha;
+  const float sz = (prev.scale.z + (curr.scale.z - prev.scale.z) * alpha) *
+                   (curr.mirrored ? -1.0f : 1.0f);
   float m3[3][3];
-  QuatToMat3Scaled(q, s, m3);
+  QuatToMat3Scaled(q, 1.0f, m3);
 
+  const float scales[3] = {sx, sy, sz};
   for (int r = 0; r < 3; r++) {
-    out[r][0] = m3[r][0];
-    out[r][1] = m3[r][1];
-    out[r][2] = m3[r][2];
+    out[r][0] = m3[r][0] * scales[r];
+    out[r][1] = m3[r][1] * scales[r];
+    out[r][2] = m3[r][2] * scales[r];
     out[r][3] = curr.raw[r][3];
   }
   out[3][0] = prev.trans.x + delta.x * alpha;
@@ -618,52 +599,27 @@ uint64_t g_activeRenderLogicFrame = 0;
 // Wanted poses collected during the current logic frame on the render thread.
 FlatPoseMap<PoseWantedItem> g_renderWantedMap;
 
-// Per-logic-frame pure M_curr cache (written on SF0, reused for all sub-frames
-// of the same logic frame).
-struct PureCurrEntry {
-  uint8_t mat64BE[64] = {};
+// Per-logic-frame caches for direct override part matrices (sub_8247DAC8 when
+// bypassing pose readers) and anchor-local cloth matrices (sub_8371A9A0 inside
+// sub_82482F80).
+struct DirectPoseSnap {
+  uint32_t entryPtr = 0;
+  uint32_t modelPtr = 0;
+  uint16_t typeId = 0;
+  DecomposedPose pose{};
 };
-struct PureCurrPart {
-  uint32_t partIdx = 0;
-  PureCurrEntry entry{};
-};
-// Flat O(1)-indexed table over kRenderObjectTable entries (retains vector
-// capacity across logic frames) with fallback for non-table entries.
-std::array<std::vector<PureCurrPart>, kRenderObjectCount> g_pureCurrByIdx{};
-std::vector<uint16_t> g_pureCurrActiveIdxs;
-std::unordered_map<uint32_t, std::vector<PureCurrPart>> g_pureCurrFallback;
+FlatPoseMap<DirectPoseSnap> g_prevDirectPoses;
+FlatPoseMap<DirectPoseSnap> g_currDirectPoses;
+uint64_t g_prevDirectLogicFrame = 0;
+uint64_t g_currDirectLogicFrame = 0;
 
-void ClearPureCurrParts() {
-  for (uint16_t idx : g_pureCurrActiveIdxs) {
-    g_pureCurrByIdx[idx].clear();
-  }
-  g_pureCurrActiveIdxs.clear();
-  g_pureCurrFallback.clear();
-}
+FlatPoseMap<DirectPoseSnap> g_prevClothPoses;
+FlatPoseMap<DirectPoseSnap> g_currClothPoses;
+uint64_t g_prevClothLogicFrame = 0;
+uint64_t g_currClothLogicFrame = 0;
 
-// Bone palette history per Slot 94 group [0..31].
-struct BoneGroupState {
-  uint64_t prevLogicFrame = 0;
-  uint32_t prevEntryPtr = 0;
-  uint32_t prevModelPtr = 0;
-  uint16_t prevTypeId = 0;
-  uint16_t prevBoneEnd = 0;
-  std::array<bool, kMaxBonesPerGroup> prevValid{};
-  std::array<DecomposedPose, kMaxBonesPerGroup> prevBones{};
-
-  uint64_t currLogicFrame = 0;
-  uint32_t currEntryPtr = 0;
-  uint32_t currModelPtr = 0;
-  uint16_t currTypeId = 0;
-  uint16_t currBoneEnd = 0;
-  bool currGroupCut = true;
-  std::array<bool, kMaxBonesPerGroup> currValid{};
-  std::array<DecomposedPose, kMaxBonesPerGroup> currBones{};
-};
-std::array<BoneGroupState, kMaxBoneGroups> g_boneGroups{};
-
-thread_local bool t_forceCurrPose = false;
-thread_local uint32_t t_activeBoneEntryPtr = 0;
+thread_local uint32_t t_activeClothEntryPtr = 0;
+thread_local bool t_inClothBuildScope = false;
 
 int EntryIndexFromPtr(uint32_t entryPtr) {
   if (entryPtr < kRenderObjectTable) return -1;
@@ -876,48 +832,28 @@ void RecomputeEntryContinuity() {
   }
 }
 
-void RotateBoneGroupsForNewFrame() {
-  for (uint32_t g = 0; g < kMaxBoneGroups; g++) {
-    BoneGroupState& st = g_boneGroups[g];
-    const uint16_t copyEnd = std::min<uint16_t>(st.currBoneEnd, kMaxBonesPerGroup);
-    if (st.currLogicFrame != 0 &&
-        st.currLogicFrame + 1 == g_activeRenderLogicFrame &&
-        copyEnd > 0) {
-      st.prevLogicFrame = st.currLogicFrame;
-      st.prevEntryPtr = st.currEntryPtr;
-      st.prevModelPtr = st.currModelPtr;
-      st.prevTypeId = st.currTypeId;
-      for (uint16_t b = 0; b < copyEnd; b++) {
-        st.prevValid[b] = st.currValid[b];
-        if (st.currValid[b]) {
-          st.prevBones[b] = st.currBones[b];
-        }
-      }
-      if (st.prevBoneEnd > copyEnd) {
-        std::fill_n(st.prevValid.begin() + copyEnd, st.prevBoneEnd - copyEnd, false);
-      }
-      st.prevBoneEnd = copyEnd;
-    } else {
-      st.prevLogicFrame = 0;
-      st.prevEntryPtr = 0;
-      st.prevModelPtr = 0;
-      st.prevTypeId = 0;
-      if (st.prevBoneEnd > 0) {
-        std::fill_n(st.prevValid.begin(),
-                    std::min<uint16_t>(st.prevBoneEnd, kMaxBonesPerGroup), false);
-        st.prevBoneEnd = 0;
-      }
-    }
-    st.currLogicFrame = g_activeRenderLogicFrame;
-    st.currEntryPtr = 0;
-    st.currModelPtr = 0;
-    st.currTypeId = 0;
-    st.currGroupCut = true;
-    if (copyEnd > 0) {
-      std::fill_n(st.currValid.begin(), copyEnd, false);
-      st.currBoneEnd = 0;
-    }
+void RotateAuxPoseCachesForNewFrame() {
+  if (g_currDirectLogicFrame != 0 &&
+      g_currDirectLogicFrame + 1 == g_activeRenderLogicFrame) {
+    std::swap(g_prevDirectPoses, g_currDirectPoses);
+    g_prevDirectLogicFrame = g_currDirectLogicFrame;
+  } else {
+    g_prevDirectPoses.Clear();
+    g_prevDirectLogicFrame = 0;
   }
+  g_currDirectPoses.Clear();
+  g_currDirectLogicFrame = g_activeRenderLogicFrame;
+
+  if (g_currClothLogicFrame != 0 &&
+      g_currClothLogicFrame + 1 == g_activeRenderLogicFrame) {
+    std::swap(g_prevClothPoses, g_currClothPoses);
+    g_prevClothLogicFrame = g_currClothLogicFrame;
+  } else {
+    g_prevClothPoses.Clear();
+    g_prevClothLogicFrame = 0;
+  }
+  g_currClothPoses.Clear();
+  g_currClothLogicFrame = g_activeRenderLogicFrame;
 }
 
 }  // namespace
@@ -938,10 +874,14 @@ void Reset() {
   g_entryCut.fill(true);
   g_activeRenderLogicFrame = 0;
   g_renderWantedMap.Clear();
-  ClearPureCurrParts();
-  for (auto& g : g_boneGroups) {
-    g = BoneGroupState{};
-  }
+  g_prevDirectPoses.Clear();
+  g_currDirectPoses.Clear();
+  g_prevDirectLogicFrame = 0;
+  g_currDirectLogicFrame = 0;
+  g_prevClothPoses.Clear();
+  g_currClothPoses.Clear();
+  g_prevClothLogicFrame = 0;
+  g_currClothLogicFrame = 0;
 }
 
 void OnLogicHandoff() {
@@ -1037,8 +977,12 @@ void OnPostRenderCopy() {
   if (!g_pendingReady) {
     return;
   }
-  // sub_837548F0 copies the staging render entries, flips 0x84C3DA38, and populates
-  // the 0x83AA56C8+1104 (sub_83751E00) buffers after sub_822F0CA8 returns.
+  // sub_837548F0 copies the staging render entries, flips 0x84C3DA38, and
+  // populates the new active side's AD0 (64-part character/object poses),
+  // E00 (root matrices), and 1152 (vec4 offsets) after sub_822F0CA8 returns.
+  // Refresh ALL wanted poses (980 active-side, AD0, and E00+1152) here so AD0
+  // limb/weapon poses stay in exact lockstep with E00 root matrices instead of
+  // reading two logic ticks behind from the pre-copy buffer.
   for (uint32_t i = 0; i < kRenderObjectCount; i++) {
     uint32_t ptr = kRenderObjectTable + i * kRenderObjectStride;
     RenderEntrySnap& re = g_pendingSnap.entries[i];
@@ -1050,12 +994,14 @@ void OnPostRenderCopy() {
     re.modelPtr = re.objectPtr;
     re.charSlot = int8_t(CharSlotFromObjectPtr(re.objectPtr));
   }
+  const uint32_t activeIdx = ng2::guest::Load32(kActiveRenderBufIdx);
   for (const PoseWantedItem& item : g_wantedPoses) {
-    if (item.key.readerKind != 2) {
+    if (item.key.readerKind == 0 && item.key.aux != 0) {
       continue;
     }
     uint32_t arg3 = ComputeCurrentArg3ForWanted(item);
-    uint32_t addr = ResolvePoseGuestAddr(2, item.key.entryPtr, item.key.partIdx, arg3);
+    uint32_t addr = ResolvePoseGuestAddr(item.key.readerKind, item.key.entryPtr,
+                                         item.key.partIdx, arg3);
     if (!addr) {
       continue;
     }
@@ -1066,9 +1012,18 @@ void OnPostRenderCopy() {
     ps.typeId = ng2::guest::Load16(item.key.entryPtr + 4);
     ps.hasRenderedPose = false;
     ps.pose = DecomposeFromBE64(ng2::guest::Virtual(addr));
-    if (item.key.aux == 0 && arg3 <= 1) {
-      uint32_t altAddr =
-          ResolvePoseGuestAddr(2, item.key.entryPtr, item.key.partIdx, arg3 ^ 1u);
+    if (item.key.readerKind == 0 && item.key.aux == 0 && activeIdx <= 1) {
+      uint32_t altAddr = ResolvePoseGuestAddr(
+          0, item.key.entryPtr, item.key.partIdx, 0, int(activeIdx ^ 1u));
+      if (altAddr && altAddr != addr) {
+        ps.altGuestAddr = altAddr;
+        ps.altPose = DecomposeFromBE64(ng2::guest::Virtual(altAddr));
+      }
+    } else if ((item.key.readerKind == 1 ||
+                (item.key.readerKind == 2 && item.key.aux == 0)) &&
+               arg3 <= 1) {
+      uint32_t altAddr = ResolvePoseGuestAddr(
+          item.key.readerKind, item.key.entryPtr, item.key.partIdx, arg3 ^ 1u);
       if (altAddr && altAddr != addr) {
         ps.altGuestAddr = altAddr;
         ps.altPose = DecomposeFromBE64(ng2::guest::Virtual(altAddr));
@@ -1094,8 +1049,7 @@ void OnRenderFrameBegin() {
 
   g_activeRenderLogicFrame = curLogicId;
   g_readableEpoch.fetch_add(1, std::memory_order_release);
-  ClearPureCurrParts();
-  RotateBoneGroupsForNewFrame();
+  RotateAuxPoseCachesForNewFrame();
 
   std::lock_guard lock(g_bridgeMutex);
   if (g_pendingReady) {
@@ -1123,11 +1077,9 @@ bool TryReadInterpolatedPose64(uint8_t readerKind, uint32_t outGuest,
   if (!ng2::high_fps::IsActive() || !g_hasCurrFrame) {
     return false;
   }
-
-  const bool forceCurr = ForceCurrPose();
   const LogicalPoseKey key = MakePoseKey(readerKind, entryPtr, partIdx, arg3);
   const uint64_t packedKey = PackPoseKey(key);
-  if (!forceCurr && ng2::high_fps::IsFirstSubFrame()) {
+  if (ng2::high_fps::IsFirstSubFrame()) {
     bool inserted = false;
     PoseWantedItem& wanted = g_renderWantedMap.EmplaceOrGet(packedKey, &inserted);
     if (inserted) {
@@ -1162,18 +1114,19 @@ bool TryReadInterpolatedPose64(uint8_t readerKind, uint32_t outGuest,
     // freezes live Curr for remaining sub-frames.
     return false;
   }
-  if (!forceCurr && !currSnap.hasRenderedPose) {
+  if (!currSnap.hasRenderedPose) {
     currSnap.renderedPose = *currPosePtr;
     currSnap.hasRenderedPose = true;
   }
 
   const float alpha = ng2::high_fps::SubFrameAlpha();
-  if (forceCurr || alpha >= 0.999f) {
+  if (alpha >= 0.999f) {
     StoreMat4BE(currPosePtr->raw, ng2::guest::Virtual(outGuest));
     return true;
   }
 
-  if (!IsEntryCut(entryPtr) && g_hasPrevFrame) {
+  const bool entryCut = IsEntryCut(entryPtr);
+  if (!entryCut && g_hasPrevFrame) {
     const PoseSnap* prevSnapPtr = g_prevFrame.poses.Find(packedKey);
     if (prevSnapPtr &&
         prevSnapPtr->modelPtr == currSnap.modelPtr &&
@@ -1194,7 +1147,7 @@ bool TryReadInterpolatedPose64(uint8_t readerKind, uint32_t outGuest,
 
 void RecordFallbackPose64(uint8_t readerKind, uint32_t entryPtr, uint32_t partIdx,
                           uint32_t arg3, const uint8_t* mat64BE) {
-  if (!ng2::high_fps::IsActive() || !g_hasCurrFrame || ForceCurrPose()) {
+  if (!ng2::high_fps::IsActive() || !g_hasCurrFrame) {
     return;
   }
   const LogicalPoseKey key = MakePoseKey(readerKind, entryPtr, partIdx, arg3);
@@ -1226,125 +1179,169 @@ void RecordFallbackPose64(uint8_t readerKind, uint32_t entryPtr, uint32_t partId
   ps.hasRenderedPose = true;
 }
 
-bool ShouldCapturePureCurr(uint32_t entryPtr) {
-  if (!ng2::high_fps::IsFirstSubFrame() || ForceCurrPose() || !entryPtr) {
-    return false;
-  }
-  uint8_t groupSlot = *ng2::guest::Virtual(entryPtr + 15);
-  return groupSlot < kMaxBoneGroups;
-}
-
-bool PureCurrMatchesInterpOutput(uint32_t entryPtr) {
-  return !g_hasPrevFrame || IsEntryCut(entryPtr) ||
-         ng2::high_fps::SubFrameAlpha() >= 0.999f;
-}
-
-const std::vector<PureCurrPart>* FindPureCurrList(uint32_t entryPtr) {
-  int idx = EntryIndexFromPtr(entryPtr);
-  if (idx >= 0) {
-    const auto& vec = g_pureCurrByIdx[size_t(idx)];
-    return vec.empty() ? nullptr : &vec;
-  }
-  auto it = g_pureCurrFallback.find(entryPtr);
-  return it != g_pureCurrFallback.end() ? &it->second : nullptr;
-}
-
-bool HasPureCurrForFrame(uint32_t entryPtr, uint32_t partIdx) {
-  const auto* list = FindPureCurrList(entryPtr);
-  if (!list) {
-    return false;
-  }
-  for (const PureCurrPart& p : *list) {
-    if (p.partIdx == partIdx) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void SetForceCurrPose(bool force) { t_forceCurrPose = force; }
-bool ForceCurrPose() { return t_forceCurrPose; }
-
-void RecordPureCurrPartMatrix(uint32_t entryPtr, uint32_t partIdx,
-                              const uint8_t* mat64BE) {
-  if (!entryPtr || !mat64BE) return;
-  auto upsert = [&](std::vector<PureCurrPart>& vec) {
-    for (PureCurrPart& p : vec) {
-      if (p.partIdx == partIdx) {
-        std::memcpy(p.entry.mat64BE, mat64BE, 64);
-        return;
-      }
-    }
-    PureCurrPart added{};
-    added.partIdx = partIdx;
-    std::memcpy(added.entry.mat64BE, mat64BE, 64);
-    vec.push_back(added);
-  };
-  int idx = EntryIndexFromPtr(entryPtr);
-  if (idx >= 0) {
-    auto& vec = g_pureCurrByIdx[size_t(idx)];
-    if (vec.empty()) {
-      g_pureCurrActiveIdxs.push_back(uint16_t(idx));
-    }
-    upsert(vec);
+void RefreshCurrAD0AfterTwist(uint32_t entryPtr) {
+  if (!ng2::high_fps::IsActive() || !g_hasCurrFrame || !IsGuestReadable(entryPtr, 24)) {
     return;
   }
-  upsert(g_pureCurrFallback[entryPtr]);
+  // Mirror sub_8371EE68's part index lookup (entry+10 -> 0x83AA56C8+976 ->
+  // model -> sub[10]+28) to refresh the exact AD0 slot mutated in place.
+  const uint8_t buf10 = *ng2::guest::Virtual(entryPtr + 10);
+  if (buf10 == 255 || buf10 >= 16) {
+    return;
+  }
+  const uint32_t table976 =
+      ng2::guest::Load32(kPoseTablesBase + kModelTable976Offset + uint32_t(buf10) * 4);
+  if (!table976) {
+    return;
+  }
+  const uint32_t modelOff = ng2::guest::Load32(entryPtr);
+  const uint32_t slotAddr = table976 + modelOff;
+  if (!IsGuestReadable(slotAddr, 4)) {
+    return;
+  }
+  const uint32_t ptr0 = ng2::guest::Load32(slotAddr);
+  if (!ptr0 || !IsGuestReadable(ptr0, 4)) {
+    return;
+  }
+  const uint32_t hdr = ng2::guest::Load32(ptr0);
+  if (!hdr || !IsGuestReadable(hdr, 36)) {
+    return;
+  }
+  if (ng2::guest::Load32(hdr + 20) <= 10) {
+    return;
+  }
+  const uint32_t subArr = ng2::guest::Load32(hdr + 32);
+  if (!subArr || !IsGuestReadable(subArr + 40, 4)) {
+    return;
+  }
+  const uint32_t sub10 = ng2::guest::Load32(subArr + 40);
+  if (!sub10 || !IsGuestReadable(sub10 + 28, 4)) {
+    return;
+  }
+  const uint32_t partIdx = ng2::guest::Load32(sub10 + 28);
+  const uint32_t activeIdx = ng2::guest::Load32(kActiveRenderBufIdx);
+  const uint32_t liveAddr = ResolvePoseGuestAddr(1, entryPtr, partIdx, activeIdx);
+  if (!liveAddr) {
+    return;
+  }
+  const LogicalPoseKey key = MakePoseKey(1, entryPtr, partIdx, activeIdx);
+  const uint64_t packedKey = PackPoseKey(key);
+  const DecomposedPose twisted = DecomposeFromBE64(ng2::guest::Virtual(liveAddr));
+  PoseSnap& ps = g_currFrame.poses.EmplaceOrGet(packedKey);
+  if (ps.altGuestAddr == liveAddr) {
+    ps.altPose = twisted;
+  } else {
+    ps.guestAddr = liveAddr;
+    ps.pose = twisted;
+  }
+  ps.modelPtr = modelOff;
+  ps.typeId = ng2::guest::Load16(entryPtr + 4);
+  ps.renderedPose = twisted;
+  ps.hasRenderedPose = true;
 }
 
-BoneBuildScope::BoneBuildScope(uint32_t entryPtr)
-    : entryPtr_(entryPtr), prevActiveEntryPtr_(t_activeBoneEntryPtr) {
-  t_activeBoneEntryPtr = entryPtr;
-  if (ng2::high_fps::SubFrameAlpha() >= 0.999f || !IsGuestReadable(entryPtr, 24)) {
+void InterpolateDirectPartMatrix(uint32_t entryPtr, uint32_t partIdx,
+                                 uint32_t matGuestAddr) {
+  if (!ng2::high_fps::IsActive() || !entryPtr || !matGuestAddr ||
+      !IsGuestReadable(entryPtr, 24) || !IsGuestReadable(matGuestAddr, 64)) {
     return;
   }
-  const auto* list = FindPureCurrList(entryPtr);
-  if (!list) {
-    return;
-  }
-  uint32_t activeIdx = ng2::guest::Load32(kActiveRenderBufIdx);
-  if (activeIdx > 4) {
-    return;
-  }
-  uint8_t buf = *ng2::guest::Virtual(entryPtr + activeIdx + 17);
-  if (buf >= 8) {
-    return;
-  }
-  uint32_t ptrTableBase =
-      ng2::guest::Load32(kPoseTablesBase + kRootCacheTableOffset +
-                         uint32_t(buf) * 4);
-  if (!ptrTableBase) {
-    return;
-  }
-  uint32_t modelOff = ng2::guest::Load32(entryPtr);
+  const uint64_t key = (uint64_t(entryPtr) << 16) | uint64_t(partIdx & 0xFFFFu);
+  const uint32_t modelPtr = ng2::guest::Load32(entryPtr);
+  const uint16_t typeId = ng2::guest::Load16(entryPtr + 4);
+  uint8_t* hostPtr = ng2::guest::Virtual(matGuestAddr);
 
-  for (const PureCurrPart& item : *list) {
-    if (savedCount_ >= kMaxSavedParts) break;
-    uint32_t ptrSlotAddr = ptrTableBase + modelOff + item.partIdx * 4;
-    if (!IsGuestReadable(ptrSlotAddr, 4)) continue;
-    uint32_t matGuestAddr = ng2::guest::Load32(ptrSlotAddr);
-    if (!IsGuestReadable(matGuestAddr, 64)) continue;
-
-    SavedMat& sm = saved_[savedCount_++];
-    sm.guestAddr = matGuestAddr;
-    uint8_t* hostPtr = ng2::guest::Virtual(matGuestAddr);
-    std::memcpy(sm.interpData, hostPtr, 64);
-    std::memcpy(hostPtr, item.entry.mat64BE, 64);
+  DirectPoseSnap* currPtr = g_currDirectPoses.Find(key);
+  // g_currDirectPoses is cleared at each logic frame's start. On a same-key
+  // re-entry inside one pass, the guest matrix may already be our interpolated
+  // output; sampling it again would compound the blend.
+  if (!currPtr) {
+    DirectPoseSnap& snap = g_currDirectPoses.EmplaceOrGet(key);
+    snap.entryPtr = entryPtr;
+    snap.modelPtr = modelPtr;
+    snap.typeId = typeId;
+    snap.pose = DecomposeFromBE64(hostPtr);
+    currPtr = &snap;
   }
+
+  const float alpha = ng2::high_fps::SubFrameAlpha();
+  if (alpha >= 0.999f || IsEntryCut(entryPtr) ||
+      g_prevDirectLogicFrame + 1 != g_currDirectLogicFrame) {
+    StoreMat4BE(currPtr->pose.raw, hostPtr);
+    return;
+  }
+  const DirectPoseSnap* prevPtr = g_prevDirectPoses.Find(key);
+  if (!prevPtr || prevPtr->modelPtr != currPtr->modelPtr ||
+      prevPtr->typeId != currPtr->typeId) {
+    StoreMat4BE(currPtr->pose.raw, hostPtr);
+    return;
+  }
+  float outMat[4][4];
+  InterpolateDecomposedMat4(prevPtr->pose, currPtr->pose, alpha, false, outMat);
+  StoreMat4BE(outMat, hostPtr);
 }
 
-BoneBuildScope::~BoneBuildScope() {
-  for (size_t i = 0; i < savedCount_; i++) {
-    std::memcpy(ng2::guest::Virtual(saved_[i].guestAddr),
-                saved_[i].interpData, 64);
+ClothBuildScope::ClothBuildScope(uint32_t entryPtr)
+    : prevEntryPtr_(t_activeClothEntryPtr), prevActive_(t_inClothBuildScope) {
+  t_activeClothEntryPtr = entryPtr;
+  t_inClothBuildScope = true;
+}
+
+ClothBuildScope::~ClothBuildScope() {
+  t_activeClothEntryPtr = prevEntryPtr_;
+  t_inClothBuildScope = prevActive_;
+}
+
+bool InClothBuildScope() { return t_inClothBuildScope; }
+
+void InterpolateClothMatrix(uint32_t outGuest, uint32_t clothObj, uint32_t boneIdx) {
+  if (!ng2::high_fps::IsActive() || !outGuest || !clothObj ||
+      !IsGuestReadable(outGuest, 64)) {
+    return;
   }
-  t_activeBoneEntryPtr = prevActiveEntryPtr_;
+  const uint32_t entryPtr = t_activeClothEntryPtr;
+  if (!entryPtr || !IsGuestReadable(entryPtr, 24)) {
+    return;
+  }
+  const uint64_t key = (uint64_t(clothObj) << 16) | uint64_t(boneIdx & 0xFFFFu);
+  const uint32_t modelPtr = ng2::guest::Load32(entryPtr);
+  const uint16_t typeId = ng2::guest::Load16(entryPtr + 4);
+  uint8_t* hostPtr = ng2::guest::Virtual(outGuest);
+
+  DirectPoseSnap* currPtr = g_currClothPoses.Find(key);
+  // g_currClothPoses is cleared at each logic frame's start; re-entry with the
+  // same key in one pass must not sample an already-blended matrix.
+  if (!currPtr) {
+    DirectPoseSnap& snap = g_currClothPoses.EmplaceOrGet(key);
+    snap.entryPtr = entryPtr;
+    snap.modelPtr = modelPtr;
+    snap.typeId = typeId;
+    snap.pose = DecomposeFromBE64(hostPtr);
+    currPtr = &snap;
+  }
+
+  const float alpha = ng2::high_fps::SubFrameAlpha();
+  if (alpha >= 0.999f || IsEntryCut(entryPtr) ||
+      g_prevClothLogicFrame + 1 != g_currClothLogicFrame) {
+    StoreMat4BE(currPtr->pose.raw, hostPtr);
+    return;
+  }
+  const DirectPoseSnap* prevPtr = g_prevClothPoses.Find(key);
+  if (!prevPtr || prevPtr->entryPtr != currPtr->entryPtr ||
+      prevPtr->modelPtr != currPtr->modelPtr ||
+      prevPtr->typeId != currPtr->typeId) {
+    StoreMat4BE(currPtr->pose.raw, hostPtr);
+    return;
+  }
+  float outMat[4][4];
+  InterpolateDecomposedMat4(prevPtr->pose, currPtr->pose, alpha, false, outMat);
+  StoreMat4BE(outMat, hostPtr);
 }
 
 Pose1152Scope::Pose1152Scope(uint32_t entryPtr, bool includeParent,
                              bool enabled) {
   if (!enabled || !ng2::high_fps::IsActive() || !g_hasCurrFrame ||
-      !g_hasPrevFrame || ForceCurrPose()) {
+      !g_hasPrevFrame) {
     return;
   }
   const float alpha = ng2::high_fps::SubFrameAlpha();
@@ -1446,99 +1443,6 @@ Pose1152Scope::~Pose1152Scope() {
     std::memcpy(ng2::guest::Virtual(saved_[i].guestAddr),
                 saved_[i].origData, 12);
   }
-}
-
-bool HandleBonePaletteWrite(uint32_t srcMat4x4, uint32_t groupSlot,
-                            uint32_t boneCount, uint32_t startIdx) {
-  if (!ng2::high_fps::IsActive()) {
-    return false;
-  }
-  if (boneCount == 0 || boneCount + startIdx > kMaxBonesPerGroup ||
-      groupSlot >= kMaxBoneGroups) {
-    return false;
-  }
-
-  uint32_t dstBase = ng2::guest::Load32(
-      kBonePaletteArray + ng2::guest::Load32(kBonePaletteSlotIdx) * 4);
-  if (!dstBase) {
-    return false;
-  }
-
-  BoneGroupState& st = g_boneGroups[groupSlot];
-  st.currBoneEnd = std::max<uint16_t>(st.currBoneEnd, uint16_t(startIdx + boneCount));
-  const uint32_t entryPtr = t_activeBoneEntryPtr;
-
-  if (ng2::high_fps::IsFirstSubFrame()) {
-    if (st.currEntryPtr == 0 && entryPtr != 0) {
-      st.currEntryPtr = entryPtr;
-      st.currModelPtr = ng2::guest::Load32(entryPtr);
-      st.currTypeId = ng2::guest::Load16(entryPtr + 4);
-
-      bool cut = IsEntryCut(entryPtr);
-      if (!cut && st.prevLogicFrame + 1 == st.currLogicFrame &&
-          st.prevEntryPtr == st.currEntryPtr &&
-          st.prevModelPtr == st.currModelPtr &&
-          st.prevTypeId == st.currTypeId) {
-        st.currGroupCut = false;
-      } else {
-        st.currGroupCut = true;
-      }
-    }
-
-    for (uint32_t b = 0; b < boneCount; b++) {
-      uint32_t idx = startIdx + b;
-      const uint8_t* srcPtr = ng2::guest::Virtual(srcMat4x4 + b * 64);
-      st.currBones[idx] = DecomposeFromBE64(srcPtr);
-      st.currValid[idx] = true;
-    }
-
-    // Check root bone (bone 0) teleport as extra safeguard against camera-cut
-    // or spawn warps within a kept slot.
-    if (!st.currGroupCut && startIdx == 0 && st.prevValid[0] && st.currValid[0] &&
-        st.prevBones[0].validAffine && st.currBones[0].validAffine) {
-      Vec3 d{
-          st.currBones[0].trans.x - st.prevBones[0].trans.x,
-          st.currBones[0].trans.y - st.prevBones[0].trans.y,
-          st.currBones[0].trans.z - st.prevBones[0].trans.z,
-      };
-      if (LengthSq3(d) > kTeleportThresholdSq) {
-        st.currGroupCut = true;
-      }
-    }
-  } else if (st.currEntryPtr == 0 && entryPtr != 0) {
-    // Bone group became visible after Pass 0 (frustum culled at Pass 0): lock
-    // identity and mark cut for this logic frame so currBones capture populates
-    // prevBones for the next logic frame.
-    st.currEntryPtr = entryPtr;
-    st.currModelPtr = ng2::guest::Load32(entryPtr);
-    st.currTypeId = ng2::guest::Load16(entryPtr + 4);
-    st.currGroupCut = true;
-  }
-
-  const float alpha = ng2::high_fps::SubFrameAlpha();
-  uint32_t dstGroupAddr = dstBase + groupSlot * kBoneGroupByteStride;
-
-  for (uint32_t b = 0; b < boneCount; b++) {
-    uint32_t idx = startIdx + b;
-    uint8_t* dstPtr = ng2::guest::Virtual(dstGroupAddr + idx * 48);
-
-    if (!st.currValid[idx]) {
-      st.currBones[idx] = DecomposeFromBE64(ng2::guest::Virtual(srcMat4x4 + b * 64));
-      st.currValid[idx] = true;
-    }
-    const DecomposedPose& curr = st.currBones[idx];
-
-    if (alpha >= 0.999f || st.currGroupCut || !st.prevValid[idx]) {
-      StoreSlot94MatBE(curr.raw, dstPtr);
-      continue;
-    }
-
-    float outMat[4][4];
-    InterpolateDecomposedMat4(st.prevBones[idx], curr, alpha, false, outMat);
-    StoreSlot94MatBE(outMat, dstPtr);
-  }
-
-  return true;
 }
 
 }  // namespace ng2::high_fps::state_bridge

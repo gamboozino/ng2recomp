@@ -124,7 +124,10 @@ constexpr std::u16string_view kInterpNote = u"Experimental: pictures blended fro
 constexpr std::u16string_view kFrameRateNote =
     u"Experimental: the game draws extra frames itself, between its 60 Hz ticks.";
 // VFR FPS Limit's description (high_fps/high_fps.cpp).
-constexpr std::u16string_view kVfrLimitNote = u"Frame rate cap for Variable (VFR) mode.";
+// (Short: the game squeezes long notes into two lines.)
+constexpr std::u16string_view kVfrLimitNote =
+    u"Match Refresh: the highest 60 Hz split your display holds (120/180/240 Hz panels). "
+    u"120 FPS: always lock 120 (for 180 Hz+ panels, to save power or hold full frames).";
 // The Options table's ids that can give our texts (g_overrides).
 constexpr uint32_t kSlotCount = 0x380;
 
@@ -136,8 +139,9 @@ enum class Kind {
 constexpr double kSensitivities[] = {0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0};
 // Render Scale's choices (render_scale).
 constexpr double kScales[] = {1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0};
-// VFR FPS Limit's choices (vfr_fps_limit; -1 = display refresh minus 3 Hz for VRR).
-constexpr int32_t kVfrLimits[] = {0, 120, 144, 165, 240, -1};
+// VFR FPS Limit's choices (vfr_fps_limit; -2 = match the display's refresh
+// rate with V-Sync, 120 = a fixed 120 FPS cap).
+constexpr int32_t kVfrLimits[] = {-2, 120};
 struct Setting {
   std::u16string_view label;
   std::array<std::u16string_view, 10> choices;
@@ -237,12 +241,11 @@ constexpr Setting kSettings[] = {
     {u"Achievement Notifications", {u"On", u"Off"}, 2, "achievement_notifications", Kind::kOnOff},
     // Frame Rate mode: 0 = 60 FPS, 1 = 120 FPS (Fixed), 2 = Variable (VFR)
     // (high_fps/high_fps.cpp; mutually exclusive with Frame Interpolation).
-    // (Variable, 2, not offered until its pacing is fixed: NG2_VFR=1 still runs it)
-    {u"Frame Rate", {u"60 FPS", u"120 FPS"}, 2, "frame_rate_mode", Kind::kLevel},
+    {u"Frame Rate", {u"60 FPS", u"120 FPS (Fixed)", u"Variable (VFR)"}, 3, "frame_rate_mode", Kind::kLevel},
     // VFR frame rate cap (high_fps/high_fps.cpp).
     {u"VFR FPS Limit",
-     {u"Unlimited", u"120 FPS", u"144 FPS", u"165 FPS", u"240 FPS", u"Display - 3 (VRR)"},
-     6,
+     {u"Match Refresh", u"120 FPS"},
+     2,
      "vfr_fps_limit",
      Kind::kVfrLimit},
     // The camera's shakes on hits and explosions (screen_shake.cpp; Graphics).
@@ -314,7 +317,7 @@ constexpr Page kPages[] = {
     {u"Graphics", 1, 0x2BB0,
      {{Row(0), Row(37), Row(3), Row(1), Row(21), Row(33), Row(30), Row(2), Row(20), Row(41)}},
      10},
-    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(6), Row(28), Row(39), Row(29)}}, 7},
+    {u"Display", 2, 0x1CC0, {{Row(4), Row(5), Row(14), Row(6), Row(28), Row(39), Row(40), Row(29)}}, 8},
     {u"Interface", 4, 0x26A0,
      {{Row(19), Row(23), Row(22), Row(7), Row(15), Row(16), Row(38)}},
      7},
@@ -662,20 +665,13 @@ uint32_t ValueOf(const Setting& setting) {
       }
       return 0;
     case Kind::kVfrLimit: {
-      int32_t limit = GetInt(setting.name);
-      if (limit < 0) {
-        return uint32_t(std::size(kVfrLimits) - 1);
-      }
-      if (limit == 0) {
-        return 0;
-      }
-      uint32_t nearest = 1;
-      for (uint32_t i = 2; i < std::size(kVfrLimits) - 1; i++) {
-        if (std::abs(kVfrLimits[i] - limit) < std::abs(kVfrLimits[nearest] - limit)) {
-          nearest = i;
-        }
-      }
-      return nearest;
+      // Two choices only: Match Refresh (-2) and a fixed 120 FPS.
+      // Stored legacy values are migrated to -2 at startup; an NG2_VFR_CAP
+      // override still shows as Match Refresh unless the cvar is 120 (the
+      // test override can behave differently), but the index can never point
+      // past the end of the two-entry table.
+      const int32_t limit = GetInt(setting.name);
+      return limit == 120 ? 1u : 0u;
     }
   }
   return 0;
@@ -2549,20 +2545,26 @@ void ng2::recomp_settings::ApplyWindowAtStart() {
     }
     g_written.clear();
   }
-  // frame_rate_mode 2 (Variable) from a test build: not offered, 60 FPS.
-  if (GetSetting("frame_rate_mode") == "2") {
-    SetSetting("frame_rate_mode", "0");
-    if (!g_configPath.empty()) {
-      SaveSettings();
-    }
-    g_written.clear();
-  }
   // input_latency from before 0.9.4 (0 Standard, 1 Low): its Low is Lowest now.
   if (GetSetting("input_latency") == "1") {
     if (rex::cvar::GetFlagSource("input_latency_level") == rex::cvar::Source::kDefault) {
       SetSetting("input_latency_level", "2");
     }
     SetSetting("input_latency", "0");
+    if (!g_configPath.empty()) {
+      SaveSettings();
+    }
+    g_written.clear();
+  }
+  // VFR FPS Limit now has only Match Refresh (-2) and 120 FPS. A value loaded
+  // from the config file that is neither needs a one-time migration: the menu
+  // used to show it as Match Refresh while the runtime still ran 0 / 144 /
+  // 165 / 240 as a different cap. Command-line / REX_* environment overrides
+  // and NG2_VFR_CAP (a separate test switch) are left untouched.
+  const std::string vfrLimit = GetSetting("vfr_fps_limit");
+  if (rex::cvar::GetFlagSource("vfr_fps_limit") == rex::cvar::Source::kConfig &&
+      vfrLimit != "-2" && vfrLimit != "120") {
+    SetSetting("vfr_fps_limit", "-2");
     if (!g_configPath.empty()) {
       SaveSettings();
     }

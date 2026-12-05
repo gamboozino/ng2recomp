@@ -506,6 +506,25 @@ bool g_lastInvX = false;
 bool g_lastInvY = false;
 bool g_lastInvInit = false;
 
+// Step 5: residual base tracking. `base` is defined per branch (activeTurn uses
+// curr + in-flight sub-frame input; decay/auto uses Lerp(prev,curr,alpha)) and
+// is redefined with the CURRENT pass's alpha whenever it changes, so switching
+// branches or logic ticks is C0 continuous.
+enum class ResidualBranch : uint8_t { kNone, kActiveTurn, kDecay, kAuto };
+ResidualBranch g_residualBranch = ResidualBranch::kNone;
+uint64_t g_residualBaseLogicId = 0;
+// Sub-frame look input already injected into g_visYaw that the 60 Hz logic
+// camera has not consumed yet: accumulated per active pass, reset to zero at
+// every logic tick (that snapshot consumed everything injected before it).
+float g_inFlightYaw = 0.0f;
+float g_inFlightPitch = 0.0f;
+
+// Redefine the residual against the branch's base with this pass's alpha.
+float RedefineResidual(float visAngle, float base, float limit, bool isYaw) {
+  const float raw = isYaw ? WrapPi(visAngle - base) : (visAngle - base);
+  return std::clamp(raw, -limit, limit);
+}
+
 void ReadProfileCameraTuning(bool* invX, bool* invY, float* speedNorm) {
   const uint32_t profile = ng2::guest::Load32(kProfilePtrAddr);
   if (!profile) {
@@ -923,6 +942,21 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
         }
       }
 
+      // Step 5: everything we injected before this snapshot was consumed by the
+      // logic camera that produced `curr` (that is what "since curr's input
+      // sample" means), so the in-flight pool restarts from zero here. This is
+      // also what keeps the base continuous across the tick: base(n+1) =
+      // curr(n+1) and base(n) = curr(n) + pool(n), with dCam ~= pool(n).
+      // The pool is read only when the residual base is redefined while the
+      // active-turn branch is selected. At a steady 2 passes/tick that happens
+      // only on Pass 0 (just cleared here), so it is zero. With 3+ passes/tick
+      // an activeTurn -> decay -> activeTurn round trip inside one tick can
+      // redefine the base again, and the decayed pool is the C0-continuous
+      // base for the resumed turn. Keep it for that case; do not use it to
+      // change the kDecay base or the leavingTurn gap.
+      g_inFlightYaw = 0.0f;
+      g_inFlightPitch = 0.0f;
+
       if (!g_visInit || cut) {
         g_visYaw = curr.yaw;
         g_visPitch = curr.pitch;
@@ -930,12 +964,16 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
         g_velPitch = 0.0f;
         g_residualYaw = 0.0f;
         g_residualPitch = 0.0f;
+        g_inFlightYaw = 0.0f;
+        g_inFlightPitch = 0.0f;
+        g_residualBranch = ResidualBranch::kNone;
+        g_residualBaseLogicId = 0;
         g_visInit = true;
-      } else {
-        // Compute residual between continuous 120 Hz visual yaw/pitch and landed Cam[n].
-        g_residualYaw = std::clamp(WrapPi(g_visYaw - curr.yaw), -0.10f, 0.10f);
-        g_residualPitch = std::clamp(g_visPitch - curr.pitch, -0.07f, 0.07f);
       }
+      // Step 5: the residual is NOT computed here against raw curr.yaw. It is
+      // defined below against the branch's base (curr + in-flight input for
+      // activeTurn, Lerp(prev,curr,alpha) for decay/auto) with THIS pass's
+      // alpha, so a tick boundary or a branch switch is C0 continuous.
     }
 
     // Continuous dt damping & angular velocity integration in 60 Hz-tick units:
@@ -950,7 +988,43 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
 
     const bool activeTurn = (std::abs(sx) > 1e-4f || std::abs(sy) > 1e-4f ||
                              std::abs(g_velYaw) > 2e-4f || std::abs(g_velPitch) > 2e-4f);
-    const bool hasResidual = (std::abs(g_residualYaw) > 1e-4f || std::abs(g_residualPitch) > 1e-4f);
+
+    // Step 5: define the residual base per branch, and redefine it whenever the
+    // base changes (new logic tick or a branch switch) using THIS pass's alpha.
+    // activeTurn: the logic camera curr.yaw lags the sub-frame input already
+    // injected into g_visYaw; subtract that in-flight input so releasing the
+    // stick doesn't look like an error that must be "corrected" backwards.
+    // decay/auto: the interpolated logic camera Lerp(prev,curr,alpha).
+    const float followYaw = LerpAngle(prev.yaw, curr.yaw, alpha);
+    const float followPitch = prev.pitch + (curr.pitch - prev.pitch) * alpha;
+    // Leaving activeTurn, the in-flight input lives inside the old base, so the
+    // stored residual no longer sees it. Treat the gap to the follow base as
+    // residual too, or the A -> auto switch would drop it in a single pass.
+    const bool leavingTurn = (g_residualBranch == ResidualBranch::kActiveTurn);
+    const float gapYaw = leavingTurn ? WrapPi(g_visYaw - followYaw) : 0.0f;
+    const float gapPitch = leavingTurn ? (g_visPitch - followPitch) : 0.0f;
+    const bool hasResidual = std::abs(g_residualYaw) > 1e-4f ||
+                             std::abs(g_residualPitch) > 1e-4f ||
+                             std::abs(gapYaw) > 1e-4f || std::abs(gapPitch) > 1e-4f;
+    const ResidualBranch branch =
+        activeTurn ? ResidualBranch::kActiveTurn
+                   : (hasResidual ? ResidualBranch::kDecay : ResidualBranch::kAuto);
+    const float baseYaw =
+        (branch == ResidualBranch::kActiveTurn)
+            ? WrapPi(curr.yaw + g_inFlightYaw)
+            : followYaw;
+    const float basePitch =
+        (branch == ResidualBranch::kActiveTurn)
+            ? std::clamp(curr.pitch + g_inFlightPitch, -1.45f, 1.45f)
+            : followPitch;
+    const bool baseChanged = (branch != g_residualBranch) ||
+                             (curr.logicFrameId != g_residualBaseLogicId) || cut;
+    if (baseChanged && g_visInit) {
+      g_residualYaw = RedefineResidual(g_visYaw, baseYaw, 0.10f, true);
+      g_residualPitch = RedefineResidual(g_visPitch, basePitch, 0.07f, false);
+      g_residualBranch = branch;
+      g_residualBaseLogicId = curr.logicFrameId;
+    }
 
     if (activeTurn) {
       float stepYaw = 0.0f;
@@ -985,6 +1059,10 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
 
       g_visYaw = WrapPi(g_visYaw - corrYaw + stepYaw);
       g_visPitch = std::clamp(g_visPitch - corrPitch + stepPitch, -1.45f, 1.45f);
+      // Track the look input this pass injected. Only the step counts: the
+      // correction term is residual absorption, not input the logic owes us.
+      g_inFlightYaw = std::clamp(WrapPi(g_inFlightYaw + stepYaw), -0.15f, 0.15f);
+      g_inFlightPitch = std::clamp(g_inFlightPitch + stepPitch, -0.10f, 0.10f);
     } else if (hasResidual && !cut) {
       // Smoothly bleed remaining look residual into auto-follow target on stick
       // release instead of snapping abruptly back to Cam[n].
@@ -993,6 +1071,10 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
       const float bleed = std::pow(0.30f, dt60);
       g_residualYaw *= bleed;
       g_residualPitch *= bleed;
+      // The in-flight pool is part of the same offset here; bleed it at the
+      // same rate so a resumed turn picks up exactly where the decay is.
+      g_inFlightYaw *= bleed;
+      g_inFlightPitch *= bleed;
       if (std::abs(g_residualYaw) < 1e-4f) g_residualYaw = 0.0f;
       if (std::abs(g_residualPitch) < 1e-4f) g_residualPitch = 0.0f;
       const float baseYaw = LerpAngle(prev.yaw, curr.yaw, alpha);
@@ -1005,6 +1087,10 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
       g_velPitch = 0.0f;
       g_residualYaw = 0.0f;
       g_residualPitch = 0.0f;
+      // The rendered angle is exactly the follow base again, so nothing is in
+      // flight any more.
+      g_inFlightYaw = 0.0f;
+      g_inFlightPitch = 0.0f;
       g_visYaw = LerpAngle(prev.yaw, curr.yaw, alpha);
       g_visPitch = prev.pitch + (curr.pitch - prev.pitch) * alpha;
       if (cut || alpha >= 0.999f) {
@@ -1060,6 +1146,10 @@ void ApplySubFrameCamera(bool isFirstPass, float alpha, float dtSec) {
   g_velPitch = 0.0f;
   g_residualYaw = 0.0f;
   g_residualPitch = 0.0f;
+  g_inFlightYaw = 0.0f;
+  g_inFlightPitch = 0.0f;
+  g_residualBranch = ResidualBranch::kNone;
+  g_residualBaseLogicId = 0;
   // (where this picture's camera points: a turn started on a later pass of the
   // tick goes on from there, not from the tick's own)
   g_visYaw = cut ? curr.yaw : LerpAngle(prev.yaw, curr.yaw, alpha);

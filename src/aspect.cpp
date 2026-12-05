@@ -30,6 +30,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fmt/format.h>
 #include <rex/logging.h>
@@ -113,7 +114,24 @@ struct Anchor {
   float cx = 0.0f, cy = 0.0f;
   float dx = 0.0f, dy = 0.0f;
 };
-std::unordered_map<uint32_t, Anchor> g_itemAnchor;
+
+// Which 2D draw path asks for an anchor. Only a sprite that is actually the
+// bow's aiming reticle may carry a 120 Hz (dx, dy): the game places that one
+// from the 60 Hz camera's projection, so it has to follow the sub-frame camera.
+// Text (sub_8370DD70), untextured rectangles (sub_8368E500) and scissor boxes
+// (sub_8375C550) are screen-space HUD. Re-projecting those would shift them on
+// Pass 0 and snap them back on Pass 1, a 60 Hz ghost when the camera turns.
+// The kind is part of the cache key so a sprite never lends its (dx, dy) to
+// another draw of the same render item.
+enum class AnchorKind : uint8_t { kStatic, kSprite };
+uint64_t AnchorKey(uint32_t item, AnchorKind kind) {
+  return uint64_t(item) | (uint64_t(kind) << 32);
+}
+std::unordered_map<uint64_t, Anchor> g_itemAnchor;
+// Render items already identified as the reticle this frame: a multi-piece
+// reticle keeps following the camera even if a later piece's quad is smaller
+// than the gate's size window.
+std::unordered_set<uint32_t> g_reticleItems;
 bool g_hud = false;  // the gameplay HUD is up this frame (health bar buckets 57-59)
 std::atomic<bool> g_hudShown{false};  // the same, for other threads
 
@@ -130,7 +148,6 @@ bool BucketLog() {
   static const bool on = std::getenv("NG2_BUCKET_LOG") != nullptr;
   return on;
 }
-
 void ScanBuckets() {
   g_itemBucket.clear();
   uint32_t parity = Load32(kBuckets + 1456) ^ 1;
@@ -158,6 +175,7 @@ void ScanBuckets() {
   // Decided again each frame: the items are render copies from a pool, so
   // an address can be another piece the next frame.
   g_itemAnchor.clear();
+  g_reticleItems.clear();
 }
 
 
@@ -249,13 +267,66 @@ bool MenuBucket(int bucket) {
 
 // The combo counter ("12 HITS", its number at 210,240 and its word at 340,240,
 // and their animated copies) is drawn with the karma panel too: it stays with
-// the left column, not where the bow's reticle would be.
+// the left column, not where the bow's reticle would be. Its glyphs also sit
+// in the 175 < y <= 190 gap just above the number, so the old 190 lower bound
+// let them through to the reticle branch (and, on ultrawide, gave them a
+// centre anchor instead of the left column's).
 bool ComboCounter(float x, float y) {
-  return x < 1280.0f / 3.0f && y > 190.0f && y < 290.0f;
+  return x < 1280.0f / 3.0f && y > 175.0f && y < 290.0f;
+}
+
+// Bucket 40 is shared by the karma panel, its bitmap numbers and reward rows,
+// the combo, the boss bar, the projectile count AND the bow's aiming reticle
+// (first-person aim and third-person auto-lock). Only the last one is placed
+// by the game's projection and needs the sub-frame camera; everything else in
+// that bucket is a static 2D HUD element.
+//
+// TU3 (544307D5) evidence: sprite quads reach sub_8368EFF8 from exactly three
+// vtable draws - sub_8368EA58 (plain textured sprite, caller lr 0x8368EB88),
+// sub_8368F578 (lr 0x8368F75C) and sub_8368FDB0 (lr 0x83690164). The reticle
+// is a small, roughly square plain sprite. Neither a dedicated "bow aiming"
+// flag nor the third-person auto-lock state could be pinned down from the
+// loaded image, so this gate is deliberately narrow: plain-sprite path only,
+// small/square quad, centre in the aim band, outside every karma/combo/boss/
+// ammo region (karma numbers/icons live in the left column, reward badges in
+// wide rows). A wider gate would re-introduce the ghost; a narrower one is
+// preferable (at worst the reticle lags a logic frame while turning).
+bool BowReticleSprite(uint32_t vertices, uint32_t caller) {
+  if (!ng2::high_fps::IsActive() || !g_hud || g_drawBucket != kKarmaBucket ||
+      caller != 0x8368EB88u || !vertices || !g_drawItem) {
+    return false;  // 60 FPS: never even inspect the quad (zero behaviour change)
+  }
+  if (g_reticleItems.count(g_drawItem)) {
+    return true;  // a previous piece of this reticle already passed the gate
+  }
+  constexpr uint32_t kStride = 24;
+  float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+  for (uint32_t i = 0; i < 4; i++) {
+    uint32_t at = vertices + i * kStride;
+    x0 = std::min(x0, LoadFloat(at));
+    x1 = std::max(x1, LoadFloat(at));
+    y0 = std::min(y0, LoadFloat(at + 4));
+    y1 = std::max(y1, LoadFloat(at + 4));
+  }
+  const float w = x1 - x0, h = y1 - y0;
+  const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+  // A crosshair (first person) or lock-on bracket (third person) is small and
+  // roughly square; a karma reward row or a gauge badge is a wide strip.
+  if (w < 4.0f || w > 128.0f || h < 4.0f || h > 128.0f || w / h < 0.5f || w / h > 2.0f) {
+    return false;
+  }
+  // Exclude the left column (karma panel + combo), the top gap and the boss
+  // bar at the bottom, and the projectile count at the right.
+  if (cx < 1280.0f / 3.0f || cx > 2560.0f / 3.0f || cy <= 190.0f || cy >= 480.0f) {
+    return false;
+  }
+  g_reticleItems.insert(g_drawItem);
+  return true;
 }
 
 // The anchor of the item being drawn, from a point of its first piece.
-Anchor ItemAnchor(float x, float y) {
+// allowReproject is true only for a sprite identified as the bow reticle.
+Anchor ItemAnchor(float x, float y, bool allowReproject = false) {
   // The counter's words (copies of its text item, which keep its layer at
   // +8; the game files them in another bucket) are at the top.
   if (g_drawItem && Load32(g_drawItem + 8) == kCounterLayer && y < 48.0f) {
@@ -269,7 +340,8 @@ Anchor ItemAnchor(float x, float y) {
   if (!g_hud || g_drawBucket < 0 || MenuBucket(g_drawBucket)) {
     return {};
   }
-  auto [it, added] = g_itemAnchor.try_emplace(g_drawItem);
+  const AnchorKind kind = allowReproject ? AnchorKind::kSprite : AnchorKind::kStatic;
+  auto [it, added] = g_itemAnchor.try_emplace(AnchorKey(g_drawItem, kind));
   if (added) {
     Anchor& a = it->second;
     if (g_drawBucket == kKarmaBucket && y >= 480.0f) {
@@ -279,7 +351,11 @@ Anchor ItemAnchor(float x, float y) {
     } else if (g_drawBucket == kKarmaBucket && y > 175.0f && !ComboCounter(x, y)) {
       float x120 = x, y120 = y;
       float dx = 0.0f, dy = 0.0f;
-      if (ng2::high_fps::IsActive() &&
+      // Only the reticle's sprite path may move with the camera. Text, rects
+      // and scissor boxes take this branch too (wide karma strings land here),
+      // but their offset must stay (0, 0): keep a.projected so the ultrawide
+      // squeeze still happens about their own centre, as before.
+      if (allowReproject && ng2::high_fps::IsActive() &&
           ng2::high_fps::camera::ReprojectScreenPoint(x, y, &x120, &y120)) {
         dx = x120 - x;
         dy = y120 - y;
@@ -311,8 +387,9 @@ float MapOffset(float k, int anchor, float size) {
 }
 
 // Squeezes and/or 120 Hz re-projects a quad (4 vertices, x and y first) in place.
-// Returns true if any vertex coordinates were modified.
-bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s) {
+// Returns true if any vertex coordinates were modified. allowReproject is set
+// only for a sprite identified as the bow reticle; rectangles never set it.
+bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s, bool allowReproject) {
   float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
   for (uint32_t i = 0; i < 4; i++) {
     float x = LoadFloat(vertices + i * stride), y = LoadFloat(vertices + i * stride + 4);
@@ -332,7 +409,7 @@ bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s) {
     }
     return true;
   }
-  Anchor a = ItemAnchor((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+  Anchor a = ItemAnchor((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, allowReproject);
   const bool shifted = a.projected && (a.dx != 0.0f || a.dy != 0.0f);
   if (!s.active() && !shifted) {
     return false;
@@ -358,14 +435,14 @@ bool TransformQuad(uint32_t vertices, uint32_t stride, Squeeze s) {
 
 template <size_t MaxQuadBytes>
 void DrawQuadTransformed(PPCContext& ctx, uint8_t* base, uint32_t vertices, uint32_t stride,
-                         Squeeze s, void (*draw)(PPCContext&, uint8_t*)) {
-  if (!vertices || (!s.active() && !ng2::high_fps::IsActive())) {
+                         Squeeze s, bool allowReproject, void (*draw)(PPCContext&, uint8_t*)) {
+  if (!vertices || (!s.active() && !allowReproject)) {
     draw(ctx, base);
     return;
   }
   uint8_t saved[MaxQuadBytes];
   std::memcpy(saved, Virtual(vertices), stride * 4);
-  const bool changed = TransformQuad(vertices, stride, s);
+  const bool changed = TransformQuad(vertices, stride, s, allowReproject);
   draw(ctx, base);
   if (changed) {
     std::memcpy(Virtual(vertices), saved, stride * 4);
@@ -625,7 +702,12 @@ REX_HOOK_RAW(sub_8368EFF8) {
     NoteCarouselArrow(vertices);
     NoteQuad(vertices, kStride);
   }
-  DrawQuadTransformed<kStride * kCount>(ctx, base, vertices, kStride, s, __imp__sub_8368EFF8);
+  // Only the bow's reticle may follow the sub-frame camera; every other
+  // sprite in bucket 40 (karma numbers, reward badges, key prompts) is a
+  // static 2D HUD element.
+  const bool reticle = BowReticleSprite(vertices, uint32_t(ctx.lr));
+  DrawQuadTransformed<kStride * kCount>(ctx, base, vertices, kStride, s, reticle,
+                                        __imp__sub_8368EFF8);
 }
 
 // A string's transform.
@@ -641,8 +723,9 @@ REX_HOOK_RAW(sub_8370DD70) {
   Squeeze s = CurrentSqueeze();
   float tx = High(ctx.r10.u64), ty = Low(ctx.r10.u64);
   NotePoint(tx, ty);
-  if (s.active() || ng2::high_fps::IsActive()) {
-    Anchor a = ItemAnchor(tx, ty);
+  if (s.active()) {
+    // Text is always screen-space HUD: never re-project it (kStatic path).
+    Anchor a = ItemAnchor(tx, ty, false);
     if (a.projected) {
       tx += a.dx;
       ty += a.dy;
@@ -655,8 +738,6 @@ REX_HOOK_RAW(sub_8370DD70) {
       float offsetX = a.projected ? a.cx * (1.0f - s.x) : MapOffset(s.x, a.x, 1280.0f);
       float offsetY = a.projected ? a.cy * (1.0f - s.y) : MapOffset(s.y, a.y, 720.0f);
       ctx.r10.u64 = Pair(tx * s.x + offsetX, ty * s.y + offsetY);
-    } else if (a.projected && (a.dx != 0.0f || a.dy != 0.0f)) {
-      ctx.r10.u64 = Pair(tx, ty);
     }
   }
   __imp__sub_8370DD70(ctx, base);
@@ -723,7 +804,10 @@ REX_HOOK_RAW(sub_8368E500) {
   if (vertices) {
     NoteQuad(vertices, kStride);
   }
-  DrawQuadTransformed<kStride * kCount>(ctx, base, vertices, kStride, s, __imp__sub_8368E500);
+  // An untextured rectangle is always screen-space HUD (health bar, gauges):
+  // never re-project it (kStatic path).
+  DrawQuadTransformed<kStride * kCount>(ctx, base, vertices, kStride, s, false,
+                                        __imp__sub_8368E500);
 }
 
 // A clip item (draw method sub_8369FB08: it saves the device's scissor and
@@ -744,7 +828,7 @@ REX_EXTERN(__imp__sub_8375C550);
 REX_HOOK_RAW(sub_8375C550) {
   Squeeze s = CurrentSqueeze();
   uint32_t rect = ctx.r4.u32;
-  if ((!s.active() && !ng2::high_fps::IsActive()) || !g_inClipItem || !g_drawItem || !rect) {
+  if (!s.active() || !g_inClipItem || !g_drawItem || !rect) {
     __imp__sub_8375C550(ctx, base);
     return;
   }
@@ -756,22 +840,15 @@ REX_HOOK_RAW(sub_8375C550) {
     __imp__sub_8375C550(ctx, base);  // the whole screen: left as it is
     return;
   }
-  Anchor a = ItemAnchor((r[0] + r[2]) * 0.5f, (r[1] + r[3]) * 0.5f);
-  const bool shifted = a.projected && (a.dx != 0.0f || a.dy != 0.0f);
-  if (!s.active() && !shifted) {
-    __imp__sub_8375C550(ctx, base);
-    return;
-  }
+  // A scissor box is screen-space HUD (the boss's health-bar fill): never
+  // re-project it (kStatic path).
+  Anchor a = ItemAnchor((r[0] + r[2]) * 0.5f, (r[1] + r[3]) * 0.5f, false);
   auto at = [](float v) { return std::max(0, int32_t(std::lround(v))); };
   auto mapX = [&](float v) {
-    float p = v + (a.projected ? a.dx : 0.0f);
-    if (!s.active()) return p;
-    return a.projected ? a.cx + (p - a.cx) * s.x : Map(p, s.x, a.x, 1280.0f);
+    return a.projected ? a.cx + (v - a.cx) * s.x : Map(v, s.x, a.x, 1280.0f);
   };
   auto mapY = [&](float v) {
-    float p = v + (a.projected ? a.dy : 0.0f);
-    if (!s.active()) return p;
-    return a.projected ? a.cy + (p - a.cy) * s.y : Map(p, s.y, a.y, 720.0f);
+    return a.projected ? a.cy + (v - a.cy) * s.y : Map(v, s.y, a.y, 720.0f);
   };
   int32_t mapped[4] = {at(mapX(float(r[0]))), at(mapY(float(r[1]))), at(mapX(float(r[2]))),
                        at(mapY(float(r[3])))};

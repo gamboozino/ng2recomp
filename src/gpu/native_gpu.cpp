@@ -520,10 +520,15 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         }
       }
       const uint64_t maxBehind = can120 ? interval * 2 : std::max(interval * 4, frequency / 20);
-      if (now - last > maxBehind) {
+      // Signed: the PLL below can push `last` past `now` by up to 40 us, and an
+      // unsigned `now - last` then read as nearly 2^64, so the stall branch
+      // fired, re-anchored `last` and dispatched a second vblank in a row
+      // (0x84C55B50 jumping by 2; it also threw away the PLL's correction).
+      const int64_t behind = int64_t(now - last);
+      if (behind > int64_t(maxBehind)) {
         last = now - interval;  // far behind (a stall): no catch-up burst
       }
-      if (now - last >= interval) {
+      if (int64_t(now - last) >= int64_t(interval)) {
         last += interval;
         if (skipNext) {  // (the drain: this step gives no vblank)
           skipNext = false;

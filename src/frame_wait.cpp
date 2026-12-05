@@ -223,6 +223,9 @@ REX_HOOK_RAW(sub_8247EA10) {
 
 namespace {
 
+thread_local bool t_inRenderSubFrame = false;
+thread_local bool t_poseReaderCalled = false;
+
 template <typename ImpFn>
 void RunPoseReader64(uint8_t readerKind, ImpFn imp, PPCContext& ctx, uint8_t* base) {
   const uint32_t outGuest = ctx.r3.u32;
@@ -231,6 +234,7 @@ void RunPoseReader64(uint8_t readerKind, ImpFn imp, PPCContext& ctx, uint8_t* ba
   const uint32_t arg3 = (readerKind == 2) ? ctx.r5.u32 : ctx.r6.u32;
 
   if (t_renderThread && ng2::high_fps::IsActive()) {
+    t_poseReaderCalled = true;
     if (ng2::high_fps::state_bridge::TryReadInterpolatedPose64(
             readerKind, outGuest, entryPtr, partIdx, arg3)) {
       return;
@@ -260,69 +264,10 @@ void RunPoseReader64(uint8_t readerKind, ImpFn imp, PPCContext& ctx, uint8_t* ba
   imp(ctx, base);
 }
 
-template <typename ImpFn>
-void RunPartPoseBuilder(ImpFn imp, PPCContext& ctx, uint8_t* base,
-                        bool patch1152) {
-  const uint32_t outGuest = ctx.r3.u32;
-  const uint32_t entryPtr = ctx.r4.u32;
-  const uint32_t partIdx = ctx.r5.u32;
-  const uint32_t arg3 = ctx.r6.u32;
-
-  {
-    ng2::high_fps::state_bridge::Pose1152Scope scope1152(entryPtr, false,
-                                                        patch1152);
-    imp(ctx, base);
-  }
-  const uint32_t resGuest = ctx.r3.u32;
-  // (the render thread's only: the main loop's tick reaches these builders
-  // too, and wrote the render thread's next-tick cache unlocked)
-  if (t_renderThread && ng2::high_fps::IsActive() &&
-      ng2::high_fps::state_bridge::ShouldCapturePureCurr(entryPtr) &&
-      !ng2::high_fps::state_bridge::HasPureCurrForFrame(entryPtr, partIdx) &&
-      resGuest != 0) {
-    if (ng2::high_fps::state_bridge::PureCurrMatchesInterpOutput(entryPtr)) {
-      ng2::high_fps::state_bridge::RecordPureCurrPartMatrix(
-          entryPtr, partIdx, ng2::guest::Virtual(resGuest));
-    } else {
-      uint8_t interpSaved[64];
-      std::memcpy(interpSaved, ng2::guest::Virtual(resGuest), 64);
-
-      ctx.r3.u32 = outGuest;
-      ctx.r4.u32 = entryPtr;
-      ctx.r5.u32 = partIdx;
-      ctx.r6.u32 = arg3;
-      ng2::high_fps::state_bridge::SetForceCurrPose(true);
-      imp(ctx, base);
-      ng2::high_fps::state_bridge::SetForceCurrPose(false);
-      const uint32_t currGuest = ctx.r3.u32 ? ctx.r3.u32 : outGuest;
-
-      ng2::high_fps::state_bridge::RecordPureCurrPartMatrix(
-          entryPtr, partIdx, ng2::guest::Virtual(currGuest));
-
-      std::memcpy(ng2::guest::Virtual(resGuest), interpSaved, 64);
-      ctx.r3.u64 = resGuest;
-    }
-  }
-}
-
-template <typename ImpFn>
-void RunBoneBuilder(ImpFn imp, PPCContext& ctx, uint8_t* base) {
-  if (ng2::high_fps::IsActive()) {
-    ng2::high_fps::state_bridge::BoneBuildScope scope(ctx.r3.u32);
-    imp(ctx, base);
-    return;
-  }
-  imp(ctx, base);
-}
-
 }  // namespace
 
 // A part's pose (r3: 64 bytes out, r4: its object's entry, r5: the part, r6:
 // which of the entry's buffer bytes).
-namespace {
-thread_local bool t_inRenderSubFrame = false;
-}  // namespace
-
 REX_EXTERN(__imp__sub_83751980);
 REX_HOOK_RAW(sub_83751980) {
   RunPoseReader64(0, __imp__sub_83751980, ctx, base);
@@ -345,37 +290,105 @@ REX_HOOK_RAW(sub_823FD810) {
   __imp__sub_823FD810(ctx, base);
 }
 
-// Part pose builders writing 0x83AA56C8+736 and forwarding matrices to rigid
-// draws; keep pure S[n] Curr roots for skeletal builders below.
+// Part pose builder for stage/override parts: patch companion vec1152 on normal
+// path, and interpolate world-space override matrices when pose readers are
+// bypassed (r27 != 0x83AC48E0).
 REX_EXTERN(__imp__sub_8247DAC8);
 REX_HOOK_RAW(sub_8247DAC8) {
-  RunPartPoseBuilder(__imp__sub_8247DAC8, ctx, base, t_inRenderSubFrame);
+  const uint32_t entryPtr = ctx.r4.u32;
+  const uint32_t partIdx = ctx.r5.u32;
+  const bool prevReaderCalled = t_poseReaderCalled;
+  t_poseReaderCalled = false;
+  {
+    ng2::high_fps::state_bridge::Pose1152Scope scope1152(entryPtr, false,
+                                                        t_inRenderSubFrame);
+    __imp__sub_8247DAC8(ctx, base);
+  }
+  const bool calledReader = t_poseReaderCalled;
+  t_poseReaderCalled = prevReaderCalled;
+  if (t_renderThread && ng2::high_fps::IsActive() && !calledReader && ctx.r3.u32 != 0) {
+    ng2::high_fps::state_bridge::InterpolateDirectPartMatrix(entryPtr, partIdx, ctx.r3.u32);
+  }
 }
 
-REX_EXTERN(__imp__sub_8247FFB0);
-REX_HOOK_RAW(sub_8247FFB0) {
-  RunPartPoseBuilder(__imp__sub_8247FFB0, ctx, base, false);
-}
-
-// Skeletal matrix builders (sole callers of sub_8232EAA0).
-REX_EXTERN(__imp__sub_82482D18);
-REX_HOOK_RAW(sub_82482D18) {
-  RunBoneBuilder(__imp__sub_82482D18, ctx, base);
-}
-
+// Cloth skeletal builder (sub_82482F80) and its anchor-local bone reader
+// (sub_8371A9A0): interpolate anchor-local cloth transforms cleanly between
+// S[n-1] and S[n] while multiplying against the already-interpolated anchor
+// matrix in 0x83AA56C8+736.
 REX_EXTERN(__imp__sub_82482F80);
 REX_HOOK_RAW(sub_82482F80) {
-  RunBoneBuilder(__imp__sub_82482F80, ctx, base);
-}
-
-// Vertex Fetch Slot 94 bone palette uploader.
-REX_EXTERN(__imp__sub_8232EAA0);
-REX_HOOK_RAW(sub_8232EAA0) {
-  if (ng2::high_fps::state_bridge::HandleBonePaletteWrite(
-          ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32)) {
+  if (t_renderThread && ng2::high_fps::IsActive()) {
+    ng2::high_fps::state_bridge::ClothBuildScope scope(ctx.r3.u32);
+    __imp__sub_82482F80(ctx, base);
     return;
   }
-  __imp__sub_8232EAA0(ctx, base);
+  __imp__sub_82482F80(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_8371A9A0);
+REX_HOOK_RAW(sub_8371A9A0) {
+  const uint32_t clothObj = ctx.r4.u32;
+  const uint32_t boneIdx = ctx.r5.u32;
+  __imp__sub_8371A9A0(ctx, base);
+  if (t_renderThread && ng2::high_fps::IsActive() &&
+      ng2::high_fps::state_bridge::InClothBuildScope() && ctx.r3.u32 != 0) {
+    ng2::high_fps::state_bridge::InterpolateClothMatrix(ctx.r3.u32, clothObj, boneIdx);
+  }
+}
+
+// In-place AD0 twist applied inside sub_8247F588: run once per logic tick
+// (Pass 0) so Pass 1+ never multiplies poolAD0 a second time, and refresh
+// g_currFrame's AD0 entry from the twisted result.
+REX_EXTERN(__imp__sub_8371EE68);
+REX_HOOK_RAW(sub_8371EE68) {
+  if (t_renderThread && ng2::high_fps::IsActive()) {
+    if (!ng2::high_fps::IsFirstSubFrame()) {
+      ctx.r3.u64 = 0;
+      return;
+    }
+    const uint32_t entryPtr = ctx.r4.u32;
+    __imp__sub_8371EE68(ctx, base);
+    if (ctx.r3.u32 == 1) {
+      ng2::high_fps::state_bridge::RefreshCurrAD0AfterTwist(entryPtr);
+    }
+    return;
+  }
+  __imp__sub_8371EE68(ctx, base);
+}
+
+// Render-thread stateful per-tick updates (spring physics inside sub_837164C8
+// and trail/afterimage ring updates at the tail of sub_8247EA10): step only on
+// Pass 0 so high-FPS sub-frames do not advance them at 2x-4x speed.
+REX_EXTERN(__imp__sub_83716C68);
+REX_HOOK_RAW(sub_83716C68) {
+  if (t_renderThread && ng2::high_fps::IsActive() && !ng2::high_fps::IsFirstSubFrame()) {
+    return;
+  }
+  __imp__sub_83716C68(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82474CE0);
+REX_HOOK_RAW(sub_82474CE0) {
+  if (t_renderThread && ng2::high_fps::IsActive() && !ng2::high_fps::IsFirstSubFrame()) {
+    return;
+  }
+  __imp__sub_82474CE0(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_824761E8);
+REX_HOOK_RAW(sub_824761E8) {
+  if (t_renderThread && ng2::high_fps::IsActive() && !ng2::high_fps::IsFirstSubFrame()) {
+    return;
+  }
+  __imp__sub_824761E8(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_824774B0);
+REX_HOOK_RAW(sub_824774B0) {
+  if (t_renderThread && ng2::high_fps::IsActive() && !ng2::high_fps::IsFirstSubFrame()) {
+    return;
+  }
+  __imp__sub_824774B0(ctx, base);
 }
 
 void Ng2VblankWait() {

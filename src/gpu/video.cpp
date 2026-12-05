@@ -520,6 +520,8 @@ void ReportPresentGaps(std::chrono::steady_clock::time_point now) {
   if (!enabled) {
     return;
   }
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
   static std::chrono::steady_clock::time_point last, start;
   static std::vector<double> gaps;
   if (last != std::chrono::steady_clock::time_point()) {
@@ -1566,13 +1568,17 @@ void EvenOutPresent() {
   int64_t now = SteadyNs();
   int64_t until = last + period * 9 / 10;
   if (last && now < until) {
-#if defined(_WIN32)
-    constexpr int64_t kSpin = 1'500'000;
-#else
-    constexpr int64_t kSpin = 300'000;
-#endif
-    if (until - now > kSpin) {
-      std::this_thread::sleep_for(std::chrono::nanoseconds(until - now - kSpin));
+    const int64_t waitNs = until - now;
+    if (PreciseSleepAvailable()) {
+      constexpr int64_t kSpin = 300'000;
+      if (waitNs > kSpin) {
+        PreciseSleepNs(waitNs - kSpin);
+      }
+    } else {
+      constexpr int64_t kSpin = 1'500'000;
+      if (waitNs > kSpin) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(waitNs - kSpin));
+      }
     }
     while (SteadyNs() < until) {
       std::this_thread::yield();
@@ -1587,7 +1593,7 @@ void PaceVfrSleepUntilNs(int64_t targetNs) {
   if (waitNs <= 0) {
     return;
   }
-  constexpr int64_t kSpinNs = 900'000;
+  constexpr int64_t kSpinNs = 300'000;
   if (waitNs > kSpinNs && PreciseSleepAvailable()) {
     PreciseSleepNs(waitNs - kSpinNs);
   } else if (waitNs > 1'500'000) {
@@ -1600,6 +1606,7 @@ void PaceVfrSleepUntilNs(int64_t targetNs) {
 
 std::mutex g_vfrTelemetryMutex;
 VfrPresentTelemetry g_vfrTel;
+std::atomic<int64_t> g_vfrGpuFenceWaitNs{0};
 int64_t g_vfrPaceNextNs = 0;
 int64_t g_vfrPaceLastPeriodNs = 0;
 int64_t g_vfrBypassLastNs = 0;
@@ -1613,28 +1620,91 @@ void ResetVfrPaceState() {
   g_vfrPaceNextNs = 0;
   g_vfrPaceLastPeriodNs = 0;
   g_vfrBypassLastNs = 0;
+  g_vfrGpuFenceWaitNs.store(0, std::memory_order_relaxed);
   std::lock_guard lock(g_vfrTelemetryMutex);
   g_vfrTel.nextPaceNs = 0;
   g_vfrTel.fifoCapBypassed = false;
 }
 
-void EvenOutVfrBypassPresent() {
-  // Enforce a 9/10-refresh anti-burst floor measured from completion of the last
-  // present() so back-to-back ~0.15 ms bursts never occur (e.g. Borderless FIFO
-  // or Input Latency Low relax), while normal VBlank-paced frames (>= 8 ms) pay 0 ms.
+double CurrentDisplayModeHz() {
   double displayHz = ng2::video::DisplayModeHz();
   if (displayHz <= 0.0) {
     if (int64_t modeNs = ng2::video::ModeRefreshNs(); modeNs > 0) {
       displayHz = 1e9 / double(modeNs);
     }
   }
-  if (displayHz <= 20.0) {
+  return displayHz;
+}
+
+int64_t CurrentDisplayRefreshPeriodNs() {
+  int64_t dummyRefresh = 0, measuredPeriod = 0;
+  if (DisplayRefresh(&dummyRefresh, &measuredPeriod) &&
+      measuredPeriod >= 1'000'000LL && measuredPeriod <= 50'000'000LL) {
+    return measuredPeriod;
+  }
+  if (int64_t modeNs = ng2::video::ModeRefreshNs();
+      modeNs >= 1'000'000LL && modeNs <= 50'000'000LL) {
+    return modeNs;
+  }
+  const double hz = CurrentDisplayModeHz();
+  return hz > 20.0 ? std::max<int64_t>(1'000'000LL, int64_t(1e9 / hz + 0.5)) : 0;
+}
+
+int32_t ConfiguredPresentMode() {
+  int32_t mode = REXCVAR_GET(present_mode);
+  if (!REXCVAR_GET(vsync) &&
+      rex::cvar::GetFlagSource("present_mode") == rex::cvar::Source::kDefault) {
+    mode = 0;
+  }
+  return std::clamp(mode, 0, 3);
+}
+
+bool VfrWantsMailbox(int32_t configuredMode) {
+  if (!ng2::high_fps::IsVfrActive() || InterpEnabled()) {
+    return false;
+  }
+  if (configuredMode == 0) {
+    return false;  // V-Sync Off stays Immediate
+  }
+  if (configuredMode == 2) {
+    return true;   // User explicitly chose Mailbox
+  }
+  // Match Refresh (-2) always keeps FIFO: the display itself paces at its
+  // refresh rate. Explicit FPS caps keep FIFO too so VRR/cap pacing drives
+  // scanout directly with 3 images. Uncapped VFR on high-refresh displays uses
+  // lightweight direct Mailbox (4 images, no g_presenter) to avoid FIFO stalls.
+  if (ng2::high_fps::VfrMatchRefresh() || ng2::high_fps::EffectiveVfrFpsLimit() > 0.0) {
+    return false;
+  }
+  const double displayHz = CurrentDisplayModeHz();
+  if (displayHz > 20.0 && displayHz <= 63.0) {
+    return false;
+  }
+  return true;
+}
+
+int32_t DesiredPresentMode(int32_t configuredMode) {
+  if ((InterpEnabled() && configuredMode != 0) || VfrWantsMailbox(configuredMode)) {
+    return 2;
+  }
+  return configuredMode;
+}
+
+void EvenOutVfrBypassPresent() {
+  // Enforce an anti-burst floor measured from completion of the last present()
+  // so back-to-back ~0.15 ms bursts never occur (e.g. Borderless FIFO or Input
+  // Latency Lowest relax), while reserving >= 2 ms (or 20%) headroom before the
+  // next VBlank so DWM/driver wakeup jitter never sleeps past a refresh.
+  const int64_t displayPeriodNs = CurrentDisplayRefreshPeriodNs();
+  if (displayPeriodNs <= 0) {
     return;
   }
-  const int64_t displayPeriodNs = std::max<int64_t>(1'000'000LL, int64_t(1e9 / displayHz + 0.5));
+  const int64_t floorNs = std::max<int64_t>(
+      displayPeriodNs / 2,
+      displayPeriodNs - std::max<int64_t>(2'000'000LL, displayPeriodNs / 5));
   const int64_t now = SteadyNs();
   if (g_vfrBypassLastNs > 0) {
-    const int64_t until = g_vfrBypassLastNs + (displayPeriodNs * 9) / 10;
+    const int64_t until = g_vfrBypassLastNs + floorNs;
     if (now < until) {
       PaceVfrSleepUntilNs(until);
     }
@@ -1644,34 +1714,13 @@ void EvenOutVfrBypassPresent() {
 bool PaceVfrPresent(bool isFifo, bool* passedPace) {
   g_vfrPaceDirty = true;
   const double capFps = ng2::high_fps::EffectiveVfrFpsLimit();
-  double displayHz = ng2::video::DisplayModeHz();
-  if (displayHz <= 0.0) {
-    if (int64_t modeNs = ng2::video::ModeRefreshNs(); modeNs > 0) {
-      displayHz = 1e9 / double(modeNs);
-    }
-  }
-  // When V-Sync FIFO is active and the VFR cap sits at or near the display's
-  // refresh rate (e.g. 120 cap on 120.02 Hz), let hardware FIFO pace the upper
-  // bound instead of running a competing fixed timer that drifts across VBlank
-  // edges. EvenOutVfrBypassPresent() enforces a 90%-refresh anti-burst floor
-  // right before present() (matching EvenOutPresent without DisplayRefresh feedback).
-  const bool fifoBypass = isFifo && displayHz > 20.0 && capFps > 0.0 && capFps >= displayHz - 0.5;
-  if (capFps <= 0.0) {
-    g_vfrPaceNextNs = 0;
-    g_vfrPaceLastPeriodNs = 0;
-    g_vfrBypassLastNs = 0;
-    std::lock_guard lock(g_vfrTelemetryMutex);
-    g_vfrTel.nextPaceNs = 0;
-    g_vfrTel.fifoPresent = isFifo;
-    g_vfrTel.fifoCapBypassed = false;
-    if (passedPace && !*passedPace) {
-      *passedPace = true;
-      if (g_vfrTel.presentsBeforePace > 0) {
-        g_vfrTel.presentsBeforePace--;
-      }
-    }
-    return false;
-  }
+  const double displayHz = CurrentDisplayModeHz();
+  // When V-Sync FIFO is active and VFR is uncapped or capped at/above the
+  // display's refresh rate (e.g. 120 cap on 120.02 Hz), let hardware FIFO pace
+  // the upper bound instead of running a competing fixed timer that drifts
+  // across VBlank edges. EvenOutVfrBypassPresent() enforces a 90%-refresh
+  // anti-burst floor right before present().
+  const bool fifoBypass = isFifo && displayHz > 20.0 && (capFps <= 0.0 || capFps >= displayHz - 0.5);
   if (fifoBypass) {
     g_vfrPaceNextNs = 0;
     g_vfrPaceLastPeriodNs = 0;
@@ -1689,6 +1738,22 @@ bool PaceVfrPresent(bool isFifo, bool* passedPace) {
     }
     return true;
   }
+  if (capFps <= 0.0) {
+    g_vfrPaceNextNs = 0;
+    g_vfrPaceLastPeriodNs = 0;
+    g_vfrBypassLastNs = 0;
+    std::lock_guard lock(g_vfrTelemetryMutex);
+    g_vfrTel.nextPaceNs = 0;
+    g_vfrTel.fifoPresent = isFifo;
+    g_vfrTel.fifoCapBypassed = false;
+    if (passedPace && !*passedPace) {
+      *passedPace = true;
+      if (g_vfrTel.presentsBeforePace > 0) {
+        g_vfrTel.presentsBeforePace--;
+      }
+    }
+    return false;
+  }
   g_vfrBypassLastNs = 0;
 
   const int64_t targetPeriodNs = std::max<int64_t>(1'000'000LL, int64_t(1e9 / capFps + 0.5));
@@ -1697,8 +1762,9 @@ bool PaceVfrPresent(bool isFifo, bool* passedPace) {
     g_vfrPaceLastPeriodNs = targetPeriodNs;
   }
   const int64_t now = SteadyNs();
-  // Re-anchor whenever we arrive late beyond small wakeup jitter so hitches
-  // never produce 2-4 ms catch-up bursts on the following frame.
+  // Re-anchor only for a genuine stall. Arriving a little late (<= maxLateNs)
+  // must keep the grid: re-anchoring on ordinary wakeup jitter was the source
+  // of the 10.5~10.75 ms step in the display interval.
   const int64_t maxLateNs = std::min<int64_t>(2'000'000LL, targetPeriodNs / 4);
   if (g_vfrPaceNextNs == 0 || now > g_vfrPaceNextNs + maxLateNs) {
     g_vfrPaceNextNs = now;
@@ -1709,12 +1775,25 @@ bool PaceVfrPresent(bool isFifo, bool* passedPace) {
     g_vfrTel.fifoPresent = isFifo;
     g_vfrTel.fifoCapBypassed = false;
   }
-  PaceVfrSleepUntilNs(g_vfrPaceNextNs);
+  const int64_t targetNs = g_vfrPaceNextNs;
+  PaceVfrSleepUntilNs(targetNs);
   const int64_t wakeNs = SteadyNs();
-  if (wakeNs > g_vfrPaceNextNs + 400'000LL) {
-    g_vfrPaceNextNs = wakeNs + targetPeriodNs;
+  // Only a genuine stall re-anchors. With the pace after submit, the submit
+  // itself takes up part of the grid slot, so compare the wake-up against the
+  // target with the same small jitter tolerance as before - not against a
+  // re-anchored point. A catch-up step has a floor of one display refresh
+  // (+0.1 ms) so a FIFO/V RR panel doesn't put two presents on the same
+  // vblank, but only for a real stall: applying it to ordinary jitter with a
+  // cap just below refresh (117 on 120 Hz) pushes the next target past a
+  // whole refresh and doubles the gap p99.
+  if (wakeNs - targetNs > maxLateNs) {
+    const int64_t displayPeriodNs = CurrentDisplayRefreshPeriodNs();
+    const int64_t catchupNs = displayPeriodNs > 0
+                                  ? std::max<int64_t>(targetPeriodNs, displayPeriodNs + 100'000LL)
+                                  : targetPeriodNs;
+    g_vfrPaceNextNs = wakeNs + catchupNs;
   } else {
-    g_vfrPaceNextNs += targetPeriodNs;
+    g_vfrPaceNextNs = targetNs + targetPeriodNs;
   }
   {
     std::lock_guard lock(g_vfrTelemetryMutex);
@@ -2478,6 +2557,20 @@ bool ResolveReadbacksQueued(uint32_t frame);
 // the frame, it is longer in a GPU-heavy scene without the game being ahead.
 thread_local int64_t t_workerPassWaitNs = 0;
 
+// The pacing sleep one pass took inside Present() - PaceVfrPresent,
+// EvenOutVfrBypassPresent, EvenOutPresent. It is a wait, not work: the draw
+// worker's work sample (avgSwapWorkNs, and the telemetry's drawWorkerWorkNs)
+// subtracts it exactly as renderActiveWorkNs does, so a software-paced mode's
+// capacity estimate is its work instead of the sleep it just did.
+//
+// Only accumulated when the pace sleep happens on the draw worker itself
+// (!RenderThreadEnabled): with the render thread on, the lambda below runs
+// there and a thread_local would land in the render thread's copy - never read,
+// never cleared, and the worker's subtraction would silently be a no-op. In
+// that configuration any back-pressure the pacing causes in the worker shows up
+// in t_workerPassWaitNs (WaitForFrame), which is already subtracted.
+thread_local int64_t t_passPaceSleepNs = 0;
+
 void WaitForFrame(uint32_t frame, bool noteWait = true) {
   if (g_commandListPending[frame]) {
     StageTimer timer(Stage::kWait);
@@ -2490,7 +2583,10 @@ void WaitForFrame(uint32_t frame, bool noteWait = true) {
         return g_renderThread.submitted.load(std::memory_order_acquire) >= g_submitTicket[frame];
       });
     }
+    const int64_t fenceStart = SteadyNs();
     g_queue->waitForCommandFence(g_commandFences[frame].get());
+    const int64_t fenceWaitNs = std::max<int64_t>(0, SteadyNs() - fenceStart);
+    g_vfrGpuFenceWaitNs.store(fenceWaitNs, std::memory_order_relaxed);
     g_commandListPending[frame] = false;
     ApplyResolveReadbacks(frame);
     const int64_t waitedNs = SteadyNs() - waitStart;
@@ -3054,27 +3150,37 @@ bool UpdateExclusiveMode() {
   return true;
 }
 
+uint32_t SwapChainImages();
 uint32_t g_lastFrameSlots = 0;
+uint32_t g_lastSwapChainImages = 0;
 
 void SyncFrameSlots() {
   uint32_t slots = FrameSlots();
+  uint32_t images = SwapChainImages();
   if (g_lastFrameSlots == 0) {
     g_lastFrameSlots = slots;
-    return;
-  }
-  if (slots == g_lastFrameSlots) {
-    return;
-  }
-  WaitForGPU();
-  if (slots < g_lastFrameSlots) {
-    for (uint32_t s = slots; s < NUM_FRAMES; s++) {
-      ReclaimSlot(s);
+  } else if (slots != g_lastFrameSlots) {
+    WaitForGPU();
+    if (slots < g_lastFrameSlots) {
+      for (uint32_t s = slots; s < NUM_FRAMES; s++) {
+        ReclaimSlot(s);
+      }
+      if (g_frame >= slots) {
+        g_frame = 0;
+      }
     }
-    if (g_frame >= slots) {
-      g_frame = 0;
-    }
+    g_lastFrameSlots = slots;
   }
-  g_lastFrameSlots = slots;
+  if (g_lastSwapChainImages == 0) {
+    g_lastSwapChainImages = images;
+  } else if (images != g_lastSwapChainImages && g_swapChain) {
+    WaitForGPU();
+    g_swapChain->setTextureCount(images);
+    g_swapChain->setAcquireInShortWaits(InterpEnabled());
+    g_swapChain->setPresentMode(RenderPresentMode(DesiredPresentMode(ConfiguredPresentMode())));
+    g_resizeRequested = true;
+    g_lastSwapChainImages = images;
+  }
 }
 
 RenderCommandList* CommandList() {
@@ -5555,12 +5661,16 @@ std::optional<PendingDraw> g_pendingDraw;
 
 
 std::atomic<int64_t> g_modeRefreshNs{0};  // the display mode's refresh (SDL), 0 not known
-// The swapchain's images: 8 with interpolation, else 3.
+// The swapchain's images: 8 with interpolation, 4 with lightweight uncapped
+// VFR Mailbox, else 3.
 uint32_t SwapChainImages() {
-  if (!InterpEnabled()) {
-    return 3;
+  if (InterpEnabled()) {
+    return 8u;
   }
-  return 8u;
+  if (VfrWantsMailbox(ConfiguredPresentMode())) {
+    return 4u;
+  }
+  return 3u;
 }
 
 // What interpolation keeps on the GPU from frame to frame: the carried
@@ -7127,11 +7237,8 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
 
   // Takes effect through a resize. vsync = false from older settings means
   // off until present_mode is set.
-  int32_t mode = REXCVAR_GET(present_mode);
-  if (!REXCVAR_GET(vsync) &&
-      rex::cvar::GetFlagSource("present_mode") == rex::cvar::Source::kDefault) {
-    mode = 0;
-  }
+  const int32_t configuredMode = ConfiguredPresentMode();
+  int32_t mode = configuredMode;
 
   // On the game thread: what reads its memory or the textures' layouts.
   HostTexture* movie = MovieTexture();
@@ -7204,6 +7311,14 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
     }
   }
   // The swapchain's part, with the frame's real command list.
+  //
+  // The pace sleep below is the call's own wait, not work done for the
+  // pass, and the worker's capacity sample must not count it. That account is a
+  // thread_local, so it is only taken when this lambda runs on the caller's
+  // thread (no render thread); otherwise the worker could never see it and any
+  // back-pressure reaches it as t_workerPassWaitNs instead (see the note on
+  // t_passPaceSleepNs). Constant for the process.
+  const bool paceSleepOnThisThread = !RenderThreadEnabled();
   OnRenderThread([=](RenderCommandList* list) mutable {
     struct PresentTelemetryScope {
       bool active = false;
@@ -7265,13 +7380,13 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
       interp.reset();
     }
     static int32_t loggedMode = -1;
-    // NG2_INTERP: the presenter shows a picture each refresh itself; mailbox
-    // presents don't block (a FIFO present in full screen may wait for the
-    // screen holding the queue, and the frame's submit with it).
-    if (InterpEnabled() && mode != 0) {
-      mode = 2;
-    }
-    bool supported = g_swapChain->setPresentMode(RenderPresentMode(std::clamp(mode, 0, 3)));
+    const bool vfrActive = ng2::high_fps::IsVfrActive();
+    // NG2_INTERP: the presenter shows each frame's pictures at their times on
+    // its own thread; Mailbox presents don't block behind a FIFO queue.
+    // Uncapped high-refresh VFR uses lightweight direct Mailbox (4 images, no
+    // g_presenter), while VRR / Fixed-FPS-cap / 60 Hz keep FIFO.
+    mode = DesiredPresentMode(configuredMode);
+    bool supported = g_swapChain->setPresentMode(RenderPresentMode(mode));
     g_presentsImmediately = mode == 0 && supported && !g_swapChain->needsResize();
     if (mode != loggedMode) {
       loggedMode = mode;
@@ -7321,7 +7436,12 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
       static std::chrono::seconds hold{5};
       const bool vfr = ng2::high_fps::IsVfrActive();
       int64_t dummyRefreshNs = 0, dummyPeriodNs = 0;
+      const double capFps = ng2::high_fps::EffectiveVfrFpsLimit();
+      const double displayHz = CurrentDisplayModeHz();
+      const bool vfrCappedBelowRefresh =
+          capFps > 0.0 && displayHz > 20.0 && capFps < displayHz - 0.5;
       const bool vfrFixedRefresh = vfr && g_swapChain->isVsyncEnabled() && !g_presentsImmediately &&
+                                   !vfrCappedBelowRefresh &&
                                    DisplayRefresh(&dummyRefreshNs, &dummyPeriodNs) &&
                                    !ng2::high_fps::Is30FpsSubFrameMode();
       auto now = std::chrono::steady_clock::now();
@@ -7356,7 +7476,11 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
           REXLOG_INFO("video: Input Latency Lowest: frames no longer repeat, no frame queued again");
         }
       }
-      if (!(vfr && mode == 0)) {
+      // In VFR with non-FIFO modes (Immediate, Mailbox, Adaptive), do not call
+      // vkWaitForPresentKHR(id - 1): under Mailbox on a fixed-refresh display
+      // (e.g. 165 Hz), synchronous 1-frame scanout waits lock frame rate to
+      // half the refresh rate whenever render + scanout exceeds one refresh.
+      if (!vfr || g_swapChain->isVsyncEnabled()) {
         auto start = std::chrono::steady_clock::now();
         g_swapChain->wait();
         bool timedOut = std::chrono::steady_clock::now() - start > std::chrono::milliseconds(90);
@@ -7377,13 +7501,11 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
     const int64_t presentWaitStartNs = SteadyNs();
     int64_t paceSleepNs = 0;
     bool vfrFifoBypassed = false;
-    const bool vfrActive = ng2::high_fps::IsVfrActive();
-    if (vfrActive) {
-      const int64_t paceStartNs = SteadyNs();
-      vfrFifoBypassed =
-          PaceVfrPresent(g_swapChain && g_swapChain->isVsyncEnabled(), &telScope.passedPace);
-      paceSleepNs = std::max<int64_t>(0, SteadyNs() - paceStartNs);
-    } else {
+    // The pace sleep now happens after submit, together with the
+    // whole frame's GPU work (see below). Keep the telemetry span from here
+    // through present() and subtract the sleep, so renderActiveWorkNs stays
+    // the CPU/GPU work rather than the wait.
+    if (!vfrActive) {
       ResetVfrPaceState();
     }
 
@@ -7648,15 +7770,17 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         g_interpLists[frame][k]->end();
       }
     }
+    int64_t frameAcquireNs = 0;
     if (g_swapChainValid && !ownHidden) {
       hurryIfShort(pictures);
       int64_t acquireStart = SteadyNs();
       g_swapChainValid = acquire(g_acquireSemaphores[frame].get(), &frameIndex);
+      frameAcquireNs = std::max<int64_t>(0, SteadyNs() - acquireStart);
       if (InterpEnabled()) {
-        NoteAcquire(SteadyNs() - acquireStart);
+        NoteAcquire(frameAcquireNs);
       }
-      g_blockedNs = SteadyNs() - acquireStart;  // (the present's wait is added below)
-      parts.acquire += SteadyNs() - acquireStart;
+      g_blockedNs = frameAcquireNs;  // (the present's wait is added below)
+      parts.acquire += frameAcquireNs;
     }
     growSemaphores();
     if (g_swapChainValid) {
@@ -7687,6 +7811,22 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
         submit(list, nullptr, 0, nullptr, 0);  // (its pictures between only)
       }
       FrameSubmitted();
+      // (Step 2) Pace after submit: the frame's command list is already with
+      // the GPU while this thread sleeps, so GPU time and the pace wait
+      // overlap instead of adding to the presented time. nextPaceNs is
+      // published here, before the present, from the same grid the sleep
+      // uses - the predictor reading it for later passes sees this frame's
+      // target, not a re-anchored one.
+      if (vfrActive) {
+        const int64_t paceStartNs = SteadyNs();
+        vfrFifoBypassed = PaceVfrPresent(g_swapChain && g_swapChain->isVsyncEnabled(),
+                                         &telScope.passedPace);
+        const int64_t paceTakenNs = std::max<int64_t>(0, SteadyNs() - paceStartNs);
+        paceSleepNs += paceTakenNs;
+        if (paceSleepOnThisThread) {
+          t_passPaceSleepNs += paceTakenNs;
+        }
+      }
       static uint64_t presents = 0;
       if (InterpEnabled() && interp && interp->paced && !starved) {
         // Each at its time on the display's grid.
@@ -7754,55 +7894,81 @@ void Present(HostTexture* frontBuffer, bool isFirstPass, bool advanceLogicFrame,
           g_presenter.WaitFor(0);
         }
         if (!vfrActive) {
+          const int64_t evenStartNs = SteadyNs();
           EvenOutPresent();
+          const int64_t evenTakenNs = std::max<int64_t>(0, SteadyNs() - evenStartNs);
+          paceSleepNs += evenTakenNs;
+          if (paceSleepOnThisThread) {
+            t_passPaceSleepNs += evenTakenNs;
+          }
         } else if (vfrFifoBypassed) {
           const int64_t bypassStartNs = SteadyNs();
           EvenOutVfrBypassPresent();
-          paceSleepNs += std::max<int64_t>(0, SteadyNs() - bypassStartNs);
+          const int64_t bypassTakenNs = std::max<int64_t>(0, SteadyNs() - bypassStartNs);
+          paceSleepNs += bypassTakenNs;
+          if (paceSleepOnThisThread) {
+            t_passPaceSleepNs += bypassTakenNs;
+          }
         }
         int64_t presentStart = SteadyNs();
         g_swapChainValid = g_swapChain->present(indices[0], &signalSemaphores[0], 1);
+        const int64_t presentEnd = SteadyNs();
+        const int64_t presentCallNs = std::max<int64_t>(0, presentEnd - presentStart);
         if (vfrFifoBypassed) {
-          g_vfrBypassLastNs = SteadyNs();
+          g_vfrBypassLastNs = presentEnd;
         }
         if (g_swapChainValid) {
           g_picturesPresented.fetch_add(1, std::memory_order_relaxed);
-          if (vfrActive || telScope.active) {
-            const int64_t presentEnd = SteadyNs();
-            const int64_t activeWorkNs =
-                std::max<int64_t>(0, (presentEnd - presentWaitStartNs) - paceSleepNs);
+          const bool trackActiveWork = ng2::high_fps::IsActive();
+          if (vfrActive || telScope.active || trackActiveWork) {
+            // Exclude swapchain acquire/present blocking waits (FIFO VSync or
+            // compositor-paced Mailbox/Adaptive) from renderActiveWorkNs, and
+            // fold in pure GPU fence wait from WaitForFrame() so only real
+            // CPU/GPU overload inflates activeWorkNs.
+            const bool swapIsFifo = g_swapChain->isVsyncEnabled();
+            int64_t activeWorkNs = std::max<int64_t>(
+                0, (presentEnd - presentWaitStartNs) - paceSleepNs - frameAcquireNs - presentCallNs);
+            activeWorkNs = std::max<int64_t>(
+                activeWorkNs, g_vfrGpuFenceWaitNs.load(std::memory_order_relaxed));
             std::lock_guard tlock(g_vfrTelemetryMutex);
-            g_vfrTel.fifoPresent = g_swapChain->isVsyncEnabled();
-            if (activeWorkNs > 0 && activeWorkNs < 100'000'000LL) {
+            if (activeWorkNs >= 0 && activeWorkNs < 100'000'000LL) {
               const int64_t prevActive = g_vfrTel.renderActiveWorkNs;
               g_vfrTel.renderActiveWorkNs =
                   prevActive > 0 ? (prevActive * 7 + activeWorkNs) / 8 : activeWorkNs;
             }
-            if (g_vfrTel.lastPresentEndNs > 0) {
-              const int64_t dt = presentEnd - g_vfrTel.lastPresentEndNs;
-              if (dt >= 1'000'000LL && dt <= 100'000'000LL) {
-                const int64_t prevPeriod = g_vfrTel.renderPresentPeriodNs;
-                g_vfrTel.renderPresentPeriodNs =
-                    prevPeriod > 0 ? (prevPeriod * 7 + dt) / 8 : dt;
-                const int64_t step = g_vfrTel.renderPresentPeriodNs;
-                const int64_t expected = g_vfrTel.lastPresentAnchorNs + step;
-                if (g_vfrTel.lastPresentAnchorNs <= 0 ||
-                    std::llabs(presentEnd - expected) > std::max<int64_t>(2'000'000LL, step / 3)) {
+            if (vfrActive || telScope.active) {
+              g_vfrTel.fifoPresent = swapIsFifo;
+              if (g_vfrTel.lastPresentEndNs > 0) {
+                const int64_t dt = presentEnd - g_vfrTel.lastPresentEndNs;
+                if (dt >= 1'000'000LL && dt <= 100'000'000LL) {
+                  const int64_t prevPeriod = g_vfrTel.renderPresentPeriodNs;
+                  g_vfrTel.renderPresentPeriodNs =
+                      prevPeriod > 0 ? (prevPeriod * 7 + dt) / 8 : dt;
+                  int64_t step = g_vfrTel.renderPresentPeriodNs;
+                  if (vfrFifoBypassed) {
+                    if (int64_t dispPeriod = CurrentDisplayRefreshPeriodNs(); dispPeriod > 0) {
+                      step = dispPeriod;
+                    }
+                  }
+                  const int64_t expected = g_vfrTel.lastPresentAnchorNs + step;
+                  if (g_vfrTel.lastPresentAnchorNs <= 0 ||
+                      std::llabs(presentEnd - expected) > std::max<int64_t>(2'000'000LL, step / 3)) {
+                    g_vfrTel.lastPresentAnchorNs = presentEnd;
+                  } else {
+                    g_vfrTel.lastPresentAnchorNs = expected + (presentEnd - expected) / 8;
+                  }
+                } else if (dt > 100'000'000LL) {
                   g_vfrTel.lastPresentAnchorNs = presentEnd;
-                } else {
-                  g_vfrTel.lastPresentAnchorNs = expected + (presentEnd - expected) / 8;
                 }
-              } else if (dt > 100'000'000LL) {
+              } else {
                 g_vfrTel.lastPresentAnchorNs = presentEnd;
               }
-            } else {
-              g_vfrTel.lastPresentAnchorNs = presentEnd;
-            }
-            g_vfrTel.lastPresentEndNs = presentEnd;
-            if (telScope.active && !telScope.finished) {
-              telScope.finished = true;
-              if (g_vfrTel.inFlightPresents > 0) {
-                g_vfrTel.inFlightPresents--;
+              g_vfrTel.lastPresentEndNs = presentEnd;
+              if (telScope.active && !telScope.finished) {
+                telScope.finished = true;
+                if (g_vfrTel.inFlightPresents > 0) {
+                  g_vfrTel.inFlightPresents--;
+                }
               }
             }
           }
@@ -8596,6 +8762,9 @@ bool CreateHostDevice() {
 
   g_swapChain = g_queue->createSwapChain(renderWindow, SwapChainImages(), BACKBUFFER_FORMAT, 1);
   g_swapChain->setAcquireInShortWaits(InterpEnabled());  // (see SwitchInterp)
+  const bool modeChanged =
+      g_swapChain->setPresentMode(RenderPresentMode(DesiredPresentMode(ConfiguredPresentMode()))) &&
+      g_swapChain->needsResize();
   // VK_EXT_present_timing under gamescope (GamescopeUntimed); NG2_PRESENT_TIMING=0
   // never, =1 everywhere it's offered (for tests).
   static const int presentTiming = [] {
@@ -8606,7 +8775,7 @@ bool CreateHostDevice() {
   if (timing && g_device->getCapabilities().presentTiming) {
     g_swapChain->setPresentTiming(true);
   }
-  if (UpdateExclusiveMode() || (timing && g_device->getCapabilities().presentTiming)) {
+  if (UpdateExclusiveMode() || modeChanged || (timing && g_device->getCapabilities().presentTiming)) {
     g_swapChain->resize();  // (made again with them)
   }
   REXLOG_INFO("video: present timing {}", g_swapChain->hasPresentTiming() ? "on"
@@ -9095,6 +9264,7 @@ void ApplyResolveReadbacks(uint32_t frame) {
 void DestroyHostDevice() {
   g_presentDrainCheck.store(false);
   g_lastFrameSlots = 0;
+  g_lastSwapChainImages = 0;
   StopDrawWorker();
   if (g_displayThread) {
     g_displayRun.store(false);
@@ -10382,6 +10552,7 @@ void Replay(const uint8_t* p) {
   if (w.passStartNs == 0) {
     w.passStartNs = SteadyNs();
     t_workerPassWaitNs = 0;
+    t_passPaceSleepNs = 0;
   }
   const RecHeader* header = &h;
   const uint8_t* at = p + sizeof(RecHeader);
@@ -10494,9 +10665,16 @@ void Replay(const uint8_t* p) {
       const int64_t doneNs = SteadyNs();
       const int64_t rawWorkNs =
           w.passStartNs > 0 ? std::max<int64_t>(0, doneNs - w.passStartNs) : 0;
-      const int64_t workNs = std::max<int64_t>(0, rawWorkNs - t_workerPassWaitNs);
+      // The pacing sleep is a wait for the slot, not work for the
+      // pass: subtracting it keeps a software-paced mode's capacity sample from
+      // including the wait it just did. Only counted when the present ran on
+      // this thread (!RenderThreadEnabled); with the render thread on it is 0
+      // here and any back-pressure arrives as t_workerPassWaitNs instead.
+      const int64_t workNs =
+          std::max<int64_t>(0, rawWorkNs - t_workerPassWaitNs - t_passPaceSleepNs);
       w.passStartNs = 0;
       t_workerPassWaitNs = 0;
+      t_passPaceSleepNs = 0;
       if (workNs > 0 && workNs < 50'000'000) {
         const int64_t sampleNs = std::min<int64_t>(workNs, 16'666'667);
         int64_t prevAvg = w.avgSwapWorkNs.load(std::memory_order_relaxed);
@@ -10704,12 +10882,11 @@ void OnLogicFrameBegin() {
 }
 
 bool CurrentPresentModeIsFifo() {
-  int32_t mode = REXCVAR_GET(present_mode);
-  if (!REXCVAR_GET(vsync) &&
-      rex::cvar::GetFlagSource("present_mode") == rex::cvar::Source::kDefault) {
-    mode = 0;
+  if (g_swapChain) {
+    return g_swapChain->isVsyncEnabled();
   }
-  return mode == 1;
+  const int32_t configured = ConfiguredPresentMode();
+  return configured == 1 && !VfrWantsMailbox(configured);
 }
 
 uint32_t DrawWorkerPendingSwaps() {
@@ -10749,7 +10926,7 @@ void OnSwap(uint32_t device, uint32_t frontBuffer) {
   const bool vfrFrame = activeHighFps && ng2::high_fps::IsActiveFrameVfr();
   const bool fifoPresent = vfrFrame && CurrentPresentModeIsFifo();
   const bool mightLoop = activeHighFps ? (vfrFrame ? ng2::high_fps::PrepareVfrSwapContinue()
-                                                   : ng2::high_fps::DecideSubFrameContinue())
+                                                   : ng2::high_fps::PrepareFixed120SwapContinue())
                                        : false;
   uint64_t swaps;
   int64_t estSwapNs = 0;
@@ -10758,8 +10935,12 @@ void OnSwap(uint32_t device, uint32_t frontBuffer) {
     if (!Recording()) {
       lock.unlock();
       RunSwap(device, frontBuffer, isFirstPass, advanceLogicFrame, false);
-      if (vfrFrame) {
-        ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, 0, fifoPresent);
+      if (activeHighFps) {
+        if (vfrFrame) {
+          ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, 0, fifoPresent);
+        } else {
+          ng2::high_fps::LatchFixed120ContinueAfterSwap(mightLoop, 0);
+        }
       }
       return;
     }
@@ -10802,8 +10983,12 @@ void OnSwap(uint32_t device, uint32_t frontBuffer) {
     estSwapNs = g_worker.avgSwapWorkNs.load(std::memory_order_acquire);
   }
   WaitForWorker(swaps);
-  if (vfrFrame) {
-    ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, estSwapNs, fifoPresent);
+  if (activeHighFps) {
+    if (vfrFrame) {
+      ng2::high_fps::LatchVfrContinueAfterSwap(mightLoop, estSwapNs, fifoPresent);
+    } else {
+      ng2::high_fps::LatchFixed120ContinueAfterSwap(mightLoop, estSwapNs);
+    }
   }
 }
 

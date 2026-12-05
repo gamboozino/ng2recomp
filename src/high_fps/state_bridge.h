@@ -3,14 +3,20 @@
 // Phase 3: Deterministic state snapshot bridge & geometry-preserving
 // skeletal/pose interpolation for the high-FPS sub-frames.
 //
-// Captures consistent end-of-logic-frame snapshots S[n] at sub_822F0CA8
-// while retaining S[n-1], verifies entity slot / model / displacement continuity,
-// and injects shortest-path quaternion SLERP + translation LERP (with safe
-// fallback for degenerate / zero-scale / non-uniform-scale matrices) into:
+// Captures consistent end-of-logic-frame snapshots S[n] across sub_822F0CA8
+// and sub_837548F0 while retaining S[n-1], verifies entity slot / model /
+// displacement continuity, and injects shortest-path quaternion SLERP +
+// translation/scale LERP (with safe fallback for degenerate / collapsed
+// dismemberment matrices) into:
 //   - Stage & object 64B pose readers (sub_83751980, sub_83751AD0, sub_83751E00)
-//   - Skeletal Vertex Fetch Slot 94 palette writer (sub_8232EAA0)
-//   - Pure Curr root tracking across sub_8247DAC8/FFB0 -> sub_82482D18/2F80 so
-//     skinned character bones are never double-interpolated.
+//   - Companion vec4 offset table 0x83AA56C8+1152 (sub_823FD810, sub_8247DAC8)
+//   - Direct override part matrices in sub_8247DAC8 (when pose readers are bypassed)
+//   - Anchor-local cloth bone transforms in sub_8371A9A0 (called by sub_82482F80)
+//
+// Because sub_8247F588 composes M_partWorld(alpha) = M_local(alpha) * M_root(alpha)
+// into 0x83AA56C8+736 directly in joint/world space, both rigid attachments and
+// skinned meshes (sub_82482D18 / sub_82482F80) multiply M_invBind against the
+// exact same joint-space interpolated matrices with zero pivot drift or lag.
 
 #pragma once
 
@@ -23,6 +29,10 @@ namespace ng2::high_fps::state_bridge {
 // the render thread for the current logic frame. Captures S[n] entity/slot
 // metadata and wanted 64-byte stage/object poses into the pending bridge buffer.
 void OnLogicHandoff();
+
+// Called on the 60 Hz logic thread right after sub_837548F0 flips 0x84C3DA38
+// and copies the new frame's AD0/E00/1152 pose buffers and render entry buffer
+// indices. Refreshes all wanted poses in S[n] from the newly populated side.
 void OnPostRenderCopy();
 
 // Called on the render thread inside sub_8247EA10 on Sub-Frame 0. Advances
@@ -35,7 +45,7 @@ void OnRenderFrameBegin();
 void Reset();
 
 // Attempts to satisfy a 64-byte row-major pose read from S[n-1] / S[n] via
-// SLERP(R) + LERP(T) at the current sub-frame alpha.
+// SLERP(R) + LERP(T, S) at the current sub-frame alpha.
 //   readerKind: 0 = sub_83751980, 1 = sub_83751AD0, 2 = sub_83751E00.
 // Returns true if outGuest (64 bytes BE) was written cleanly.
 bool TryReadInterpolatedPose64(uint8_t readerKind, uint32_t outGuest,
@@ -47,39 +57,36 @@ bool TryReadInterpolatedPose64(uint8_t readerKind, uint32_t outGuest,
 void RecordFallbackPose64(uint8_t readerKind, uint32_t entryPtr, uint32_t partIdx,
                           uint32_t arg3, const uint8_t* mat64BE);
 
-// Pure Curr (alpha=1.0) tracking for sub_8247DAC8 / sub_8247FFB0 so that
-// sub_82482D18 / sub_82482F80 multiply skeletal hierarchies against un-interpolated
-// root matrices before sub_8232EAA0 interpolates the full composite bone matrices.
-bool ShouldCapturePureCurr(uint32_t entryPtr);
-bool PureCurrMatchesInterpOutput(uint32_t entryPtr);
-bool HasPureCurrForFrame(uint32_t entryPtr, uint32_t partIdx);
-void SetForceCurrPose(bool force);
-bool ForceCurrPose();
-void RecordPureCurrPartMatrix(uint32_t entryPtr, uint32_t partIdx,
-                              const uint8_t* mat64BE);
+// Refreshes the AD0 pose matrix in g_currFrame after sub_8371EE68 applies its
+// in-place upper-body twist on Pass 0 so every sub-frame reads the twisted S[n]
+// pose without re-applying the twist on Pass 1+.
+void RefreshCurrAD0AfterTwist(uint32_t entryPtr);
 
-// RAII guard for sub_82482D18 / sub_82482F80: temporarily swaps the entry's
-// cached 0x83AA56C8+736 part matrices to pure S[n] Curr while bones are built,
-// records active entryPtr for sub_8232EAA0, and restores M(alpha) on exit.
-class BoneBuildScope {
+// Interpolates a direct world-space override part matrix returned by
+// sub_8247DAC8 when it bypasses sub_83751980 / sub_83751E00.
+void InterpolateDirectPartMatrix(uint32_t entryPtr, uint32_t partIdx,
+                                 uint32_t matGuestAddr);
+
+// RAII scope for sub_82482F80 so sub_8371A9A0 knows the owning render entry
+// for continuity/cut checks and only interpolates render-thread cloth calls.
+class ClothBuildScope {
  public:
-  explicit BoneBuildScope(uint32_t entryPtr);
-  ~BoneBuildScope();
+  explicit ClothBuildScope(uint32_t entryPtr);
+  ~ClothBuildScope();
 
-  BoneBuildScope(const BoneBuildScope&) = delete;
-  BoneBuildScope& operator=(const BoneBuildScope&) = delete;
+  ClothBuildScope(const ClothBuildScope&) = delete;
+  ClothBuildScope& operator=(const ClothBuildScope&) = delete;
 
  private:
-  struct SavedMat {
-    uint32_t guestAddr = 0;
-    uint8_t interpData[64] = {};
-  };
-  static constexpr size_t kMaxSavedParts = 256;
-  uint32_t entryPtr_ = 0;
-  uint32_t prevActiveEntryPtr_ = 0;
-  SavedMat saved_[kMaxSavedParts];
-  size_t savedCount_ = 0;
+  uint32_t prevEntryPtr_ = 0;
+  bool prevActive_ = false;
 };
+
+bool InClothBuildScope();
+
+// Interpolates an anchor-local cloth bone matrix produced by sub_8371A9A0
+// inside sub_82482F80 between S[n-1] and S[n] at SubFrameAlpha().
+void InterpolateClothMatrix(uint32_t outGuest, uint32_t clothObj, uint32_t boneIdx);
 
 // RAII guard for render readers (sub_823FD810 / sub_8247DAC8) that load
 // 0x83AA56C8+1152 (vec4 companion to sub_83751E00) inline from guest memory:
@@ -104,11 +111,5 @@ class Pose1152Scope {
   SavedVec saved_[kMaxSavedEntries];
   size_t savedCount_ = 0;
 };
-
-// Vertex Fetch Slot 94 skeletal bone palette hook (sub_8232EAA0).
-// Returns true when handled directly (wrote SLERPed 3x4 BE transposed bones
-// into Slot 94). Returns false to fall back to the original guest function.
-bool HandleBonePaletteWrite(uint32_t srcMat4x4, uint32_t groupSlot,
-                            uint32_t boneCount, uint32_t startIdx);
 
 }  // namespace ng2::high_fps::state_bridge
