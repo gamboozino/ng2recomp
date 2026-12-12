@@ -50,6 +50,7 @@ Pull requests are welcome. A patch attached to an issue works too.
   person's disc.
 - Commit messages start with the area when it helps (`Renderer:`, `Menus:`, `Audio:`, ...) and name
   the issue.
+- Make sure you understand the code in your pull request.
 - Commits and pull requests credit only the people who made them: no AI or LLM tool as a co-author
   (no `Co-Authored-By:` trailer naming one) and no "Generated with ..." line in PR descriptions.
 
