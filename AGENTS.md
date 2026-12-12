@@ -21,8 +21,6 @@ the rules that keep a test run from disturbing the machine it runs on.
 - `thirdparty/rexglue-sdk`, `XenosRecomp`, `plume`: submodules, forks with this port's changes on
   their `ng2` branches (a change there is a commit on the fork, pushed, then the submodule's new
   commit here).
-- Commits and pull requests credit only the people who made them: no AI or LLM tool as a co-author
-  (no `Co-Authored-By:` trailer naming one) and no "Generated with ..." line in PR descriptions.
 - `packaging/`: the AppImage (`appimage/build.sh`: the portable one, built in a container;
   `appimage/build-local.sh`: the native build, for this machine only), the Windows build
   (`windows/build.sh`) and their resources. Both packages carry the game built twice, x86-64-v2
@@ -218,3 +216,12 @@ Ghidra (headless) on the loaded image works well for this game: import the image
 `0x82000000` as `PowerPC:BE:64:A2ALT-32addr`. The recompiled C++ in `generated/default/` carries each
 instruction as a comment, which helps where Ghidra stops. What is known about the menus is in
 `docs/menus.md`.
+
+## Conventions
+
+- Match the surrounding code: comments say why, in plain sentences; names and idioms as nearby.
+- A behaviour change gets checked in a headless run, measured (positions, timings, logs), not
+  assumed, and at the aspect ratios it touches.
+- Commits are small and describe the change; no build output, captures or game data in them.
+- Commit messages and credit follow [CONTRIBUTING.md](CONTRIBUTING.md#code): the area first, the
+  issue named, and no AI or LLM tool credited.
