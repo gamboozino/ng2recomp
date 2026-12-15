@@ -269,6 +269,12 @@ target_link_libraries(ng2 PRIVATE plume)
 # Internal shaders (present, copies), HLSL compiled to SPIR-V with the DXC
 # that ships with XenosRecomp and embedded in the executable.
 set(NG2_DXC_DIR "${NG2_XENOS_RECOMP_DIR}/thirdparty/dxc-bin")
+if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(NG2_DXC_ARCH arm64)
+else()
+    set(NG2_DXC_ARCH x64)
+endif()
+
 set(NG2_INTERNAL_SHADERS
     "fullscreen_vs:vs_6_0"
     "present_ps:ps_6_0"
@@ -293,8 +299,8 @@ foreach(_entry ${NG2_INTERNAL_SHADERS})
     add_custom_command(
         OUTPUT "${_cpp}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${NG2_SHADER_DIR}/internal"
-        COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${NG2_DXC_DIR}/lib/x64"
-            "${NG2_DXC_DIR}/bin/x64/dxc-linux" -T ${_profile} -E main -spirv
+        COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${NG2_DXC_DIR}/lib/${NG2_DXC_ARCH}"
+            "${NG2_DXC_DIR}/bin/${NG2_DXC_ARCH}/dxc-linux" -T ${_profile} -E main -spirv
             -fvk-use-dx-layout -HV 2021 -Qstrip_debug -Fo "${_spv}" "${_hlsl}"
         COMMAND ${CMAKE_COMMAND} -DINPUT=${_spv} -DOUTPUT=${_cpp} -DNAME=g_${_name}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake"
