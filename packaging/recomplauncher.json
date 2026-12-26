@@ -25,7 +25,8 @@
     }
   ],
   "start": {
-    "program": ["NinjaGaiden2-x86_64.AppImage", "ng2.exe"]
+    "program": ["NinjaGaiden2-x86_64.AppImage", "ng2.exe"],
+    "opens": "game"
   },
   "prepare": {
     "program": ["NinjaGaiden2-x86_64.AppImage", "ng2.exe"],
@@ -46,6 +47,11 @@
   "saves": ["{data}/user"],
   "system": {
     "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
-    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } }
+    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } },
+    "minimum": {
+      "os": "Windows 10 (version 1803 or later) or 11, 64-bit, or 64-bit Linux with glibc 2.35 or newer and Python 3",
+      "cpu": "64-bit with SSE4.2 (any from about 2009 on)",
+      "gpu": "A GPU with Vulkan 1.3 drivers"
+    }
   }
 }
